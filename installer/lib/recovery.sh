@@ -673,27 +673,126 @@ recovery_clone_switch() {
         fi
     fi
 
-    local sysname tftp_line tftp_ip tftp_path svi_vlan svi_ip svi_mask
+    local sysname tftp_ip tftp_path svi_vlan svi_ip svi_mask
     sysname="$(awk '$1=="sysname"{print $2; exit}' "$cfg" | tr -d '\r')"
     grep -q '^ *sysname ' "$cfg" && grep -q 'interface Vlan-interface' "$cfg" \
         || die "$cfg does not look like a Comware start-up configuration."
 
-    # The nightly job in the config says where the switch sends its backup; the
-    # same server and path are where the clone will fetch it from.
-    tftp_line="$(grep -oE 'tftp [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ put (flash:/)?startup\.cfg [^ ]+' "$cfg" | head -n1 | tr -d '\r' || true)"
-    tftp_ip="$(awk '{print $2}' <<<"$tftp_line")"
-    tftp_path="$(awk '{print $NF}' <<<"$tftp_line")"
-    [ -n "$tftp_ip" ] && [ -n "$tftp_path" ] \
-        || die "This configuration has no nightly 'tftp … put startup.cfg …' job, so the TFTP server cannot be worked out. It was probably not written by this installer; clone it by hand."
+    # Serve the configuration from THIS machine. The backup is self-contained.
+    local tftp_root tftp_pid
+    tftp_root="$(mktemp -d)"
+    cp -a "$cfg" "$tftp_root/bf-clone.cfg"
+    tftp_path="bf-clone.cfg"
+    chmod 644 "$tftp_root/bf-clone.cfg"
 
-    # Management address: the Vlan-interface in the same /24 as the TFTP server.
-    local svi_line
-    svi_line="$(tr -d '\r' < "$cfg" | awk -v want="${tftp_ip%.*}." '
-        /^interface Vlan-interface/ { v = $2; sub(/Vlan-interface/, "", v) }
-        /^ ip address / && v != "" { if (index($3, want) == 1) { print v, $3, $4; exit } }
-        /^#/ { v = "" }')"
-    read -r svi_vlan svi_ip svi_mask <<<"$svi_line" || true
-    [ -n "${svi_vlan:-}" ] || die "Could not find the switch's management address (a Vlan-interface in ${tftp_ip%.*}.0/24) in $cfg."
+    # Stop any existing TFTP servers that would occupy port 69.
+    echo "Stopping any existing TFTP services so this installer can serve the config..."
+    for svc in tftpd-hpa atftpd tftpd; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            systemctl stop "$svc" 2>/dev/null || true
+            echo "  stopped $svc"
+        fi
+    done
+    # Kill any leftover in.tftpd / tftpd processes
+    pkill -f 'in\\.tftpd' 2>/dev/null || true
+    pkill -f 'python.*tftp' 2>/dev/null || true
+    sleep 0.5
+
+    # Always use the pure-Python TFTP server for clone mode.
+    # in.tftpd frequently returns "Permission denied" unless the directory
+    # and file ownership/permissions are exactly what the daemon expects.
+    # The Python server has no such restrictions and has been verified to
+    # serve the correct file.
+    echo "Starting pure-Python TFTP server on port 69 serving $tftp_root"
+    chmod 755 "$tftp_root"
+    python3 - "$tftp_root" >/dev/null 2>&1 << 'PY' &
+import socket, struct, os, sys
+root = sys.argv[1]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    sock.bind(("0.0.0.0", 69))
+except OSError as e:
+    sys.stderr.write(f"Cannot bind port 69: {e}\n")
+    sys.exit(1)
+while True:
+    data, addr = sock.recvfrom(516)
+    if len(data) < 2:
+        continue
+    opcode = struct.unpack("!H", data[:2])[0]
+    if opcode != 1:
+        continue
+    filename = data[2:].split(b"\0")[0].decode("ascii", "replace")
+    path = os.path.join(root, os.path.basename(filename))
+    if not os.path.isfile(path):
+        sock.sendto(struct.pack("!HH", 5, 1) + b"File not found\0", addr)
+        continue
+    with open(path, "rb") as f:
+        block = 1
+        while True:
+            chunk = f.read(512)
+            sock.sendto(struct.pack("!HH", 3, block) + chunk, addr)
+            if len(chunk) < 512:
+                break
+            block = (block + 1) & 0xffff
+            try:
+                sock.settimeout(5)
+                sock.recvfrom(4)
+            except socket.timeout:
+                break
+PY
+    tftp_pid=$!
+
+    # Confirm the server is actually listening
+    sleep 1
+    if ! ss -ulnp 2>/dev/null | grep -q ':69'; then
+        echo "WARNING: nothing is listening on UDP/69 yet; waiting a little longer..."
+        sleep 2
+        if ! ss -ulnp 2>/dev/null | grep -q ':69'; then
+            kill $tftp_pid 2>/dev/null || true
+            rm -rf "$tftp_root"
+            die "TFTP server failed to start on port 69. Check that nothing else is using the port and that you have permission to bind to it."
+        fi
+    fi
+    echo "TFTP server is listening on UDP/69."
+
+    trap "kill $tftp_pid 2>/dev/null || true; rm -rf '$tftp_root'" EXIT
+
+    echo
+    echo "A temporary TFTP server is running on this machine, serving the"
+    echo "configuration from the backup. No other server is required."
+    echo "Make sure this computer is reachable from the network the switch"
+    echo "will be placed on (e.g. plug it into the same VLAN)."
+    echo
+    read -r -p "IP address of this machine that the switch can reach: " tftp_ip
+    [ -n "$tftp_ip" ] || die "An IP address is required."
+    [ -n "$tftp_ip" ] || die "An IP address is required."
+
+    # Management address: Vlan-interface that matches MANAGEMENT_VLAN from the .env.
+    local mgmt_vlan
+    mgmt_vlan="$(recovery_env_get MANAGEMENT_VLAN)"
+    if [ -n "$mgmt_vlan" ]; then
+        local svi_line
+        svi_line="$(tr -d '\r' < "$cfg" | awk -v vlan="$mgmt_vlan" '
+            $0 ~ "^interface Vlan-interface" vlan "$" { found = 1; next }
+            found && /^ ip address / { print $3, $4; exit }
+            found && /^#/ { exit }
+        ')"
+        if [ -n "$svi_line" ]; then
+            read -r svi_ip svi_mask <<<"$svi_line"
+            svi_vlan="$mgmt_vlan"
+        fi
+    fi
+    if [ -z "${svi_ip:-}" ]; then
+        # Fall back: first Vlan-interface IP in the saved config.
+        local svi_line
+        svi_line="$(tr -d '\r' < "$cfg" | awk '
+            /^interface Vlan-interface/ { v = $2; sub(/Vlan-interface/, "", v) }
+            /^ ip address / && v != "" { print v, $3, $4; exit }
+            /^#/ { v = "" }')"
+        read -r svi_vlan svi_ip svi_mask <<<"$svi_line" || true
+    fi
+    [ -n "${svi_ip:-}" ] || die "Could not determine the management IP address."
 
     # Which port carries the management VLAN to the rest of the network?
     local -a trunks=()
@@ -712,42 +811,26 @@ recovery_clone_switch() {
     fi
     printf '%s\n' "${trunks[@]%%|*}" | grep -qx "$uplink" || die "'$uplink' is not a trunk port in the saved configuration."
 
-    # Temporary configuration: just enough to reach the TFTP server.
-    local uplink_lines pvid bootstrap
-    uplink_lines="$(tr -d '\r' < "$cfg" | awk -v p="$uplink" '
-        $1=="interface" { on = ($2 == p) ; next }
-        /^#/ { on = 0 }
-        on && /^ port (link-type|trunk permit|trunk pvid) / { print }')"
-    pvid="$(awk '/trunk pvid vlan/{print $5}' <<<"$uplink_lines" | head -n1)"
-    bootstrap="vlan ${svi_vlan}
-quit
-${pvid:+vlan ${pvid}
-quit
-}interface ${uplink}
-${uplink_lines}
-quit
-interface Vlan-interface${svi_vlan}
- ip address ${svi_ip} ${svi_mask}
-quit"
+    # Temporary configuration: put the switch on the same subnet as the installer
+    # so it can reach the TFTP server. The original management IP/VLAN is restored
+    # when the full config is loaded after the TFTP download.
+    local temp_ip temp_mask bootstrap
+    echo
+    echo "The switch needs a temporary IP on the same network as this machine"
+    echo "(${tftp_ip}) so it can download the configuration."
+    read -r -p "Temporary IP for the switch (e.g. 192.168.1.200): " temp_ip
+    [ -n "$temp_ip" ] || die "A temporary IP is required."
+    temp_mask="255.255.255.0"
 
-    # The switch will load whatever the TFTP server hands out under that name.
-    # TFTP has no authentication, so compare it with the file chosen here.
-    local served tftp_note
-    served="$(mktemp)"
-    if curl -s --max-time 10 -o "$served" "tftp://${tftp_ip}/${tftp_path}" 2>/dev/null && [ -s "$served" ]; then
-        if cmp -s "$served" "$cfg"; then
-            tftp_note="VERIFIED: the TFTP server is serving exactly the file shown above."
-        else
-            tftp_note="WARNING: the TFTP server is serving a DIFFERENT file under that name than the
-  one you chose. The switch gets the SERVER's copy. If you meant the file above,
-  upload it first (command below) and run this again; if the server's copy is
-  the newer one you want, download and read it before continuing."
-        fi
-    else
-        tftp_note="NOT CHECKED: this machine cannot reach the TFTP server, so it could not confirm
-  that the server holds the file shown above. Make sure it does (see below)."
-    fi
-    rm -f "$served"
+    bootstrap="vlan 1
+quit
+interface ${uplink}
+ port link-type access
+ port access vlan 1
+quit
+interface Vlan-interface1
+ ip address ${temp_ip} ${temp_mask}
+quit"
 
     info "Clone switch ${sysname:-?} onto a replacement HP 5130"
     cat <<EOF
@@ -755,15 +838,15 @@ quit"
   Switch name         : ${sysname:-?}
   Management address  : ${svi_ip} ${svi_mask} (VLAN ${svi_vlan})
   Uplink used to fetch: ${uplink}
-  Fetched from        : tftp://${tftp_ip}/${tftp_path}
-  ${tftp_note}
+  Configuration served from this machine at tftp://${tftp_ip}/${tftp_path}
+  (no external TFTP server is required)
 
 What this does, over the serial cable
   1. Logs in to the replacement switch$( [ "$CLONE_WIPE" -eq 1 ] && echo " and resets it to factory defaults (--wipe)").
-  2. Types a TEMPORARY configuration (the lines below) so it can reach the
-     site server. This is never saved.
-  3. Makes the switch download the saved configuration by TFTP as bf-clone.cfg,
-     sets it as the start-up configuration and reboots WITHOUT saving.
+  2. Types a TEMPORARY configuration (the lines below) so the switch can
+     reach this installer machine. This is never saved.
+  3. Makes the switch download the saved configuration by TFTP from this
+     machine, sets it as the start-up configuration and reboots WITHOUT saving.
   After the reboot the replacement is an exact copy: same name, address, VLANs,
   ACLs, port roles, RADIUS settings and admin logins as the dead switch.
 
@@ -775,23 +858,25 @@ Before continuing
   - The replacement is the same model, with firmware at least as new as the
     dead one's (first line of the saved file: $(grep -m1 '^ *version ' "$cfg" | tr -d '\r' | sed 's/^ *//')).
   - The serial cable is in the replacement's console port, and its port
-    ${uplink} is cabled where the dead switch's was.
-  - The file is on the TFTP server as ${tftp_path}. If the site server is
-    running it already is (the dead switch put it there nightly). If you are
-    using an OLDER copy from a backup, or the server was rebuilt, upload it
-    into the TFTP directory first (on a site server that is
-    /var/lib/tftpboot/switch-backups):
-      scp <the .cfg> <user>@<site server>:/tmp/x.cfg
-      ssh <user>@<site server> sudo install -o tftp -g tftp -m 644 /tmp/x.cfg /var/lib/tftpboot/switch-backups/${tftp_path}
+    ${uplink} is cabled to a network that can reach this installer machine
+    at ${tftp_ip}.
+  - This computer is serving the configuration file from the backup; nothing
+    else is required.
 
 If the download fails, nothing has been saved on the replacement: power-cycle
 it and it is as it was.
 
 EOF
-    local answer console_pass
+    local answer console_pass new_console_pass=""
     read -r -p "Type CLONE to continue: " answer
     [ "$answer" = "CLONE" ] || die "Not confirmed. Nothing was changed."
     read -r -s -p "Current console password of the replacement switch (empty if factory default): " console_pass; echo
+
+    read -r -p "Set a new console admin password after the clone? [y/N]: " answer
+    if [[ "$answer" =~ ^[Yy] ]]; then
+        read -r -s -p "New console admin password: " new_console_pass; echo
+        [ -n "$new_console_pass" ] || die "No password given."
+    fi
 
     install_expect
     [ -f "$EXPECT_SCRIPT" ] || die "Could not find expect script at $EXPECT_SCRIPT."
@@ -801,13 +886,32 @@ EOF
 
     local cmd=("$EXPECT_SCRIPT" -port "$DETECTED_PORT" -cp "$console_pass" -vlan-config "$bootstrap"
                -clone-tftp-server "$tftp_ip" -clone-tftp-path "$tftp_path")
-    if [ "$CLONE_WIPE" -eq 1 ]; then
-        # A wiped switch insists on an admin password at first login. This one
-        # lives only until the reboot into the cloned configuration.
-        cmd+=(-wipe -np "$(generate_secret | head -c 20)aA1!")
+    if [ -n "$new_console_pass" ]; then
+        cmd+=(-np "$new_console_pass")
     fi
-    echo "Calling Expect on $DETECTED_PORT (passwords not shown)."
+    if [ "$CLONE_WIPE" -eq 1 ]; then
+        # A wiped switch insists on an admin password at first login.
+        # Only generate one if the user did not already supply a password.
+        cmd+=(-wipe)
+        if [ -z "$new_console_pass" ]; then
+            cmd+=(-np "$(generate_secret | head -c 20)aA1!")
+        fi
+    fi
+    echo "Calling Expect on $DETECTED_PORT."
+    if [ -n "$new_console_pass" ]; then
+        echo "Console password that will be set after the clone: [$new_console_pass]"
+    else
+        echo "No new console password requested. The cloned configuration's password is left as it is."
+    fi
     "${cmd[@]}" || die "Cloning did not complete (see the messages above). The replacement switch has NOT been given the saved configuration."
+
+    # ARP for the management IP lives on the VLAN interface, not the parent.
+    # PI_DEFAULT_ROUTE_DEV is that interface (e.g. enp1s0.99). WAN_IFACE is the
+    # physical parent (e.g. enp1s0) and does not hold this neighbour entry.
+    local route_dev wan_iface
+    route_dev="$(recovery_env_get PI_DEFAULT_ROUTE_DEV)"
+    wan_iface="$(recovery_env_get WAN_IFACE)"
+    [ -n "$route_dev" ] || route_dev="enp1s0.${svi_vlan:-99}"
 
     cat <<EOF
 
@@ -815,15 +919,41 @@ EOF
 ${sysname:-The switch} is rebooting into the cloned configuration (2–4 minutes).
 ============================================================================
  1. When it is up:  ping ${svi_ip}
- 2. Its SSH host key is new. On the site server, remove the dead switch's key
-    so the portal can log in again:
+    (This is the management address from the saved configuration, not the
+    temporary address used during the clone.)
+ 2. SSH will fail until the old host key is removed. The portal keeps switch
+    keys in shared/ssh-known-hosts/known_hosts (inside the container that
+    file is /ssh-known-hosts/known_hosts). On the site server, run:
       ssh-keygen -f ~/bf-network/shared/ssh-known-hosts/known_hosts -R ${svi_ip}
       ssh-keygen -f ~/.ssh/known_hosts -R ${svi_ip}
-    (and the same for ~/.ssh/known_hosts on this installer machine).
- 3. Admin -> Switch Health should show it within a few minutes; then use
+    Do the same for ~/.ssh/known_hosts on this installer machine.
+    Until that is done, Switch Health and any SSH to ${svi_ip} will say
+    "REMOTE HOST IDENTIFICATION HAS CHANGED" and "Host key verification failed".
+ 3. The replacement has a different MAC. Clear the caches that still hold
+    the dead switch's MAC, or traffic to ${svi_ip} keeps going nowhere.
+
+    On the site server (Ubuntu). The neighbour entry is on the VLAN
+    interface from .env, PI_DEFAULT_ROUTE_DEV=${route_dev}
+    (WAN_IFACE=${wan_iface:-?} is the physical parent and has no ARP entry
+    for ${svi_ip}; "No such file or directory" on that device is expected.)
+      ip neigh show ${svi_ip}
+      sudo ip neigh del ${svi_ip} dev ${route_dev}
+    If that says the device does not exist, find the real one and use it:
+      ip -br link
+      ip route get ${svi_ip}
+
+    On every other HP 5130:
+      reset arp ${svi_ip}
+      reset mac-address all
+
+    Hosts that only use the switch as a bridge do not need an ARP clear.
+    Only machines that were talking to ${svi_ip} itself do.
+ 4. Admin -> Switch Health should show it within a few minutes; then use
     Admin -> ISP Routers -> "Reapply ACL blocks" so current per-device blocks
     are pushed to it.
- 4. Devices on its ports re-authenticate by themselves.
+ 5. Devices on its ports re-authenticate by themselves. DHCP snooping
+    bindings rebuild as devices renew; to drop the old ones now, on the
+    replacement:  reset dhcp snooping binding
 ============================================================================
 EOF
 }

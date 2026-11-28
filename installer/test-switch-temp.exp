@@ -95,6 +95,10 @@ set change_password   [expr {$new_password ne ""}]
 set set_ip            [expr {$mgmt_ip ne ""}]
 set configure_uplink  [expr {$uplink_nn ne ""}]
 
+# Preserve the user's requested console password so wipe/first-login
+# logic cannot overwrite it.
+set requested_new_password $new_password
+
 set serial [open $port "r+"]
 
 fconfigure $serial \
@@ -509,10 +513,10 @@ if {$do_wipe} {
                 }
                 -re {First login|password reset|Old password:} {
                     puts "First-login password change required after factory reset"
+                    puts "Temporary password for this session only: \[$target_pass\]"
+                    puts "Wanted console password is left unchanged: \[$requested_new_password\]"
                     apply_first_login $try_pass $target_pass
                     set current_pass $target_pass
-                    set new_password $target_pass
-                    set change_password 1
                     set used_empty [expr {$try_pass eq ""}]
                     set logged_in 1
                 }
@@ -567,7 +571,6 @@ if {$do_wipe} {
             send "quit\r"
             expect -re {<[^>\r\n]+>}
             set current_pass $target_pass
-            set new_password $target_pass
             set change_password 1
         }
     }
@@ -777,7 +780,20 @@ if {$set_ip} {
     send "quit\r"
 }
 if {[info exists vlan_config] && $vlan_config ne ""} {
-    send "$vlan_config\r"
+    # Send the temporary config line by line so each command is accepted.
+    foreach line [split $vlan_config "\n"] {
+        set line [string trim $line]
+        if {$line eq ""} { continue }
+        send "$line\r"
+        expect {
+            -re {\[.*\]} {}
+            -re {<[^>\r\n]+>} {}
+            timeout {}
+        }
+        sleep 0.3
+    }
+    # Give the interface a moment to come up.
+    sleep 5
 }
 
 if {[info exists dynamic_config] && $dynamic_config ne ""} {
@@ -805,18 +821,29 @@ if {[info exists clone_tftp_server] && $clone_tftp_server ne ""} {
         }
     }
 
-    # A trunk that has just come up can take ~30 s to forward (spanning tree).
+    # Interface may take a few seconds to come up after the temporary config.
+    puts "clone: waiting 12 s for the uplink interface to come up..."
+    sleep 12
+
     set reachable 0
-    for {set try 1} {$try <= 15} {incr try} {
-        send "ping -c 1 -t 2 $clone_tftp_server\r"
+    for {set try 1} {$try <= 20} {incr try} {
+        send "ping -c 2 $clone_tftp_server\r"
+        # Look for the success line, then wait for the prompt.
+        set saw_success 0
         expect {
-            -re {1 packet\(s\) received} { set reachable 1; exp_continue }
+            -re {[1-9][0-9]* packet\(s\) received} { set saw_success 1 }
+            timeout {}
+        }
+        expect {
             -re {<[^>\r\n]+>} {}
             timeout {}
         }
-        if {$reachable} { break }
-        puts "clone: TFTP server $clone_tftp_server not reachable yet (try $try/15)"
-        sleep 5
+        if {$saw_success} {
+            set reachable 1
+            break
+        }
+        puts "clone: TFTP server $clone_tftp_server not reachable yet (try $try/20)"
+        sleep 4
     }
     if {!$reachable} {
         puts "ERROR: clone: $clone_tftp_server never answered ping. Check the uplink cable/port."
@@ -906,6 +933,163 @@ if {[info exists clone_tftp_server] && $clone_tftp_server ne ""} {
         }
     }
     puts "\nclone: switch is rebooting into the cloned configuration."
+
+    # If a new console password was requested, wait for reboot and set it.
+    if {$new_password ne ""} {
+        puts "Waiting for switch to reboot so the new console password can be set..."
+        sleep 150
+        set timeout 20
+        set woke 0
+        for {set wake 1} {$wake <= 20} {incr wake} {
+            send "\r"
+            expect {
+                -re {[Ll]ogin:|[Uu]sername:} { set woke 1 }
+                -re {[Pp]assword:}           { set woke 2 }
+                -re {<[^>\r\n]+>}          { set woke 3 }
+                timeout {}
+            }
+            if {$woke > 0} { break }
+        }
+        if {$woke == 0} {
+            puts "WARNING: switch did not return to a prompt. Set the console password manually."
+            exit 0
+        }
+        if {$woke == 1} {
+            send "admin\r"
+            expect -re {[Pp]assword:}
+        }
+        # Try the temporary password first. If the cloned config has a different
+        # password, ask the user for it.
+        set try_pass $current_pass
+        set logged_in 0
+        for {set try 1} {$try <= 3} {incr try} {
+            send "$try_pass\r"
+            expect {
+                -re {<[^>\r\n]+>} { set logged_in 1; break }
+                -re {AAA authentication failed|[Ii]ncorrect|[Ll]ogin failed} {
+                    puts "Login failed (try $try)."
+                    if {$try < 3} {
+                        puts -nonewline "Current console password on the cloned switch: "
+                        flush stdout
+                        stty -echo
+                        expect_user -re "(.*)\n" { set try_pass $expect_out(1,string) }
+                        stty echo
+                        puts ""
+                        send "admin\r"
+                        expect -re {[Pp]assword:}
+                    }
+                }
+                timeout {
+                    puts "Login timed out."
+                    break
+                }
+            }
+        }
+        if {!$logged_in} {
+            puts "Could not log in to set the new password. Do it manually."
+            exit 0
+        }
+        send "system-view\r"
+        expect -re {\[[^\]]+\]}
+        send "local-user admin\r"
+        expect {
+            -re {doesn.t exist|not exist} {
+                puts "admin user does not exist; creating it."
+                send "local-user admin class manage\r"
+                expect -re {\[[^\]]+\]}
+            }
+            -re {\[[^\]]+\]} {}
+            timeout {}
+        }
+        set final_pass $requested_new_password
+        if {$final_pass eq ""} { set final_pass $new_password }
+        puts "DEBUG: password that logged in (sent as Old password): \[$try_pass\]"
+        puts "DEBUG: setting console password to \[$final_pass\]"
+        send "password simple $final_pass\r"
+        set pw_result ""
+        expect {
+            -re {[Oo]ld password:} {
+                puts "Switch asked for the old password. Sending \[$try_pass\]"
+                send "$try_pass\r"
+                exp_continue
+            }
+            -re {Updating user information} {
+                set pw_result "ACCEPTED"
+                exp_continue
+            }
+            -re {doesn.t exist|not exist|Can't find the username} {
+                set pw_result "USER_DOES_NOT_EXIST"
+                exp_continue
+            }
+            -re {too simple|too short|not meet|composition|complexity} {
+                set pw_result "REJECTED_BY_POLICY"
+                exp_continue
+            }
+            -re {[\r\n]\[[^\r\n\]]+\]} {
+                if {$pw_result eq ""} { set pw_result "ACCEPTED" }
+            }
+            timeout {
+                if {$pw_result eq ""} { set pw_result "TIMEOUT" }
+            }
+        }
+        puts "Password change result: $pw_result"
+        if {$pw_result eq "USER_DOES_NOT_EXIST"} {
+            puts "admin user missing. Creating it and retrying \[$final_pass\]"
+            send "quit\r"
+            expect -re {\[[^\]]+\]}
+            send "local-user admin class manage\r"
+            expect -re {\[[^\]]+\]}
+            send "password simple $final_pass\r"
+            expect {
+                -re {Updating user information} { exp_continue }
+                -re {\[[^\]]+\]} {}
+                timeout {}
+            }
+        }
+        if {$pw_result eq "REJECTED_BY_POLICY"} {
+            puts "ERROR: switch rejected \[$final_pass\]. Console password was not changed."
+            exit 0
+        }
+        send "service-type ssh https terminal\r"
+        expect -re {\[[^\]]+\]}
+        send "authorization-attribute user-role network-admin\r"
+        expect -re {\[[^\]]+\]}
+        send "quit\r"
+        expect -re {\[[^\]]+\]}
+        send "quit\r"
+        expect -re {<[^>\r\n]+>}
+        send "save force\r"
+        expect -re {<[^>\r\n]+>}
+        puts "Password command sent and config saved."
+
+        # Verify: log out and back in with the new password.
+        # After quit the switch shows "Press ENTER to get started" — must send Enter.
+        send "quit\r"
+        sleep 1
+        send "\r"
+        expect {
+            -re {Press ENTER|Press Enter} { send "\r"; exp_continue }
+            -re {[Ll]ogin:|[Uu]sername:} { puts "At login prompt for verification." }
+            timeout {
+                send "\r"
+                expect {
+                    -re {[Ll]ogin:|[Uu]sername:} { puts "At login prompt for verification." }
+                    timeout { puts "Did not return to login for verification."; exit 0 }
+                }
+            }
+        }
+        send "admin\r"
+        expect -re {[Pp]assword:}
+        puts "DEBUG: sending new password for verification: \[$final_pass\]"
+        send "$final_pass\r"
+        expect {
+            -re {<[^>\r\n]+>} { puts "SUCCESS: logged in with the new console password (\[$final_pass\])." }
+            -re {AAA authentication failed|[Ii]ncorrect|[Ll]ogin failed} {
+                puts "FAILURE: new password was rejected. The console password was NOT changed."
+            }
+            timeout { puts "TIMEOUT on verification login." }
+        }
+    }
     sleep 3
     exit 0
 }

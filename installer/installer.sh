@@ -22,13 +22,29 @@ set -euo pipefail
 #     is not an ISP LAN.
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Locate the directory that contains installer.sh, then find lib/ relative to it.
+# Works even if the script is invoked via a symlink or from a different cwd.
+_SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$_SCRIPT_PATH" ]; do
+    _LINK_DIR="$(cd "$(dirname "$_SCRIPT_PATH")" && pwd)"
+    _SCRIPT_PATH="$(readlink "$_SCRIPT_PATH")"
+    [[ "$_SCRIPT_PATH" != /* ]] && _SCRIPT_PATH="$_LINK_DIR/$_SCRIPT_PATH"
+done
+SCRIPT_DIR="$(cd "$(dirname "$_SCRIPT_PATH")" && pwd)"
+
+# If we are already inside lib/, step up one level.
+if [ "$(basename "$SCRIPT_DIR")" = "lib" ] && [ -f "$SCRIPT_DIR/../installer.sh" ]; then
+    SCRIPT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
+
 EXPECT_SCRIPT="$SCRIPT_DIR/test-switch-temp.exp"
 
 # Shared pieces: bf-central install/restore, and the disaster-recovery modes.
 for _lib in central recovery; do
     if [ ! -f "$SCRIPT_DIR/lib/$_lib.sh" ]; then
-        echo "ERROR: $SCRIPT_DIR/lib/$_lib.sh is missing. Copy the whole installer/ directory, not only installer.sh." >&2
+        echo "ERROR: $SCRIPT_DIR/lib/$_lib.sh is missing." >&2
+        echo "Make sure you have the full installer/ directory (installer.sh + lib/)." >&2
+        echo "Current SCRIPT_DIR=$SCRIPT_DIR" >&2
         exit 1
     fi
     # shellcheck disable=SC1090
