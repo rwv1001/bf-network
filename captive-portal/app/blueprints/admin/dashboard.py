@@ -67,6 +67,23 @@ from radius_coa import send_coa_change
 
 logger = logging.getLogger(__name__)
 
+
+def _current_ip_sort_expr():
+    """SQL expression equal to Device.ip_address (the current active lease IP),
+    usable in ORDER BY. Mirrors the @property in models.Device."""
+    return (
+        db.session.query(IPLease.ip_address)
+        .filter(
+            IPLease.mac_address == Device.mac_address,
+            IPLease.lease_expiry > datetime.utcnow(),
+        )
+        .order_by(IPLease.lease_start.desc())
+        .limit(1)
+        .correlate(Device)
+        .scalar_subquery()
+    )
+
+
 dashboard_bp = Blueprint('dashboard', __name__)
 
 KEA_SOCKET = os.getenv('KEA_CONTROL_SOCKET', '/kea/sockets/kea4-ctrl-socket')
@@ -263,7 +280,14 @@ def index():
             User.email.desc() if devices_order == 'desc' else User.email.asc()
         )
     else:
-        _dcol = getattr(Device, devices_sort, Device.first_seen)
+        if devices_sort == 'ip_address':
+            # Device.ip_address is a Python @property, not a column; sort by
+            # the same "current lease" IP via a correlated subquery instead.
+            _dcol = _current_ip_sort_expr()
+        elif devices_sort in Device.__table__.columns:
+            _dcol = Device.__table__.columns[devices_sort]
+        else:
+            _dcol = Device.first_seen
         devices_query = devices_query.order_by(
             _dcol.desc() if devices_order == 'desc' else _dcol.asc()
         )
@@ -287,7 +311,10 @@ def index():
     valid_unreg_sorts = {'mac_address', 'ip_address', 'first_seen', 'last_seen'}
     if unregistered_sort not in valid_unreg_sorts:
         unregistered_sort = 'last_seen'
-    sort_col = getattr(Device, unregistered_sort, Device.last_seen)
+    if unregistered_sort == 'ip_address':
+        sort_col = _current_ip_sort_expr()
+    else:
+        sort_col = getattr(Device, unregistered_sort, Device.last_seen)
     unregistered_query = unregistered_query.order_by(
         sort_col.desc() if unregistered_order == 'desc' else sort_col.asc()
     )
