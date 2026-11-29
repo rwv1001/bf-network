@@ -257,7 +257,7 @@
 </div>
 {% endif %}
 <div id="statusMessage" style="display: none; margin-top: 20px; padding: 15px; border-radius: 8px; text-align: center;"></div>
-<div id="confirmWarning" style="display: {% if show_status and device and device.internet_accessible == True and not device.ownership_validated %}block{% else %}none{% endif %}; margin-top: 10px; padding: 12px 15px; border-radius: 8px; background-color: #fff3cd; color: #856404; border: 1px solid #ffeeba; text-align: center;">{% if show_status and device and device.internet_accessible == True and not device.ownership_validated %}&#9888; Please click the <strong>Accept and Keep Access</strong> link in the confirmation email you have just received within the next <strong>{{ confirm_timeout_minutes|default(2) }} minute{{ 's' if (confirm_timeout_minutes|default(2)) != 1 else '' }}</strong> or your internet access will be blocked.{% endif %}</div>
+<div id="confirmWarning" style="display: {% if show_status and device and device.internet_accessible == True and not device.ownership_validated %}block{% else %}none{% endif %}; margin-top: 10px; padding: 12px 15px; border-radius: 8px; background-color: #fff3cd; color: #856404; border: 1px solid #ffeeba; text-align: center;">{% if show_status and device and device.internet_accessible == True and not device.ownership_validated %}&#9888; Please click the <strong>Accept and Keep Access</strong> link in the confirmation email you have just received within the next <strong>{{ confirm_timeout_text }}</strong> or the device will be unregistered and will lose internet access.{% endif %}</div>
 <div id="institutionLink" style="display: none; margin-top: 8px; text-align: center;"></div>
 <div id="userHomeLink" style="display: {% if show_status and device and device.internet_accessible == True and user_home_url %}block{% else %}none{% endif %}; margin-top: 8px; text-align: center;">{% if show_status and device and device.internet_accessible == True and user_home_url %}<a href="{{ user_home_url }}" class="btn" style="display:inline-block;">Go to your home page</a>{% endif %}</div>
 
@@ -285,6 +285,8 @@ document.addEventListener('DOMContentLoaded', function() {
         return preferred;
     })();
     const apiUrl = (path) => `${pollBase}${path}`;
+    // Live confirmation window from WIFI_CONFIRM_TIMEOUT_SEC — never a hardcoded 2 minutes.
+    const confirmTimeoutText = {{ confirm_timeout_text|tojson }};
     const showStatusMode = {{ 'true' if show_status else 'false' }};
     // An explicit reassignment is already in the fresh registration workflow.
     // Do not let the normal device-status poll redisplay the old-VLAN warning
@@ -654,7 +656,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 } else {
                     showStatus(message + ' Checking access...', 'success');
                     if (data.needs_ownership_confirmation) {
-                        showConfirmWarning(data.confirm_timeout_minutes);
+                        showConfirmWarning(data.confirm_timeout_text);
                     }
                     startAccessCheck();
                 }
@@ -1028,7 +1030,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     } else {
                         showStatus((data.message || 'Device registered successfully') + ' Checking access...', 'success');
                         if (data.needs_ownership_confirmation) {
-                            showConfirmWarning(data.confirm_timeout_minutes);
+                            showConfirmWarning(data.confirm_timeout_text);
                         }
                         startAccessCheck();
                     }
@@ -1108,7 +1110,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         } else {
                             showStatus('Request approved! Checking internet access.... You may need to unplug and replug your device if no internet access is detected after a couple of minutes.', 'success');
                             if (data.needs_ownership_confirmation) {
-                                showConfirmWarning(data.confirm_timeout_minutes);
+                                showConfirmWarning(data.confirm_timeout_text);
                             }
                             startAccessCheck();
                         }
@@ -1186,7 +1188,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         userHomeLink.style.display = 'block';
                     }
                     if (data.ownership_validated === false) {
-                        showConfirmWarning(data.confirm_timeout_minutes);
+                        showConfirmWarning(data.confirm_timeout_text);
                     }
                     return;
                 }
@@ -1252,11 +1254,11 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    function showConfirmWarning(timeoutMinutes) {
+    function showConfirmWarning(timeoutText) {
         const confirmWarning = document.getElementById('confirmWarning');
         if (!confirmWarning) return;
-        const mins = timeoutMinutes || {{ confirm_timeout_minutes|default(2) }};
-        confirmWarning.innerHTML = `&#9888; Please click the <strong>Accept and Keep Access</strong> link in the confirmation email you have just received within the next <strong>${mins} minute${mins !== 1 ? 's' : ''}</strong> or your internet access will be blocked.`;
+        const text = timeoutText || confirmTimeoutText;
+        confirmWarning.innerHTML = `&#9888; Please click the <strong>Accept and Keep Access</strong> link in the confirmation email you have just received within the next <strong>${text}</strong> or the device will be unregistered and will lose internet access.`;
         confirmWarning.style.display = 'block';
         startOwnershipPoll();
     }

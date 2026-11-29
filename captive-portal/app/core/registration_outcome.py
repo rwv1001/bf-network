@@ -90,13 +90,25 @@ def decide_registration_outcome(
     return RegistrationDecision(code, False, password_required, False, needs_confirmation)
 
 
-def _minutes_text(minutes: int) -> str:
-    return f"{minutes} minute{'s' if minutes != 1 else ''}"
+def _timeout_text(timeout_text=None, timeout_minutes=None) -> str:
+    """Duration shown in the box: always from the live timeout, never a hardcoded '2 minutes'."""
+    if timeout_text:
+        return timeout_text
+    if timeout_minutes is not None:
+        from core.portal_utils import format_duration
+        try:
+            return format_duration(int(timeout_minutes) * 60)
+        except (TypeError, ValueError):
+            pass
+    from core.portal_utils import wifi_confirm_timeout_text
+    return wifi_confirm_timeout_text()
 
 
-def registration_outcome_items(code, *, network=None, timeout_minutes=2,
+def registration_outcome_items(code, *, network=None, timeout_text=None,
+                               timeout_minutes=None,
                                email_domain=None, domain_password=False):
     """Return the list of bullet strings for an outcome code (plain text)."""
+    timeout_text = _timeout_text(timeout_text, timeout_minutes)
     on_net = f" on {network}" if network else ""
     if domain_password and email_domain:
         pw_kind = (f"your {email_domain} email password (or your network password, "
@@ -111,8 +123,8 @@ def registration_outcome_items(code, *, network=None, timeout_minutes=2,
             f"This email address is pre-approved{on_net}, so no administrator approval is needed "
             "and your device is registered straight away.",
             "We will email you to say a new device has been registered. You must click "
-            f"\u201cAccept and Keep Access\u201d in that email within {_minutes_text(timeout_minutes)}, "
-            "otherwise the device is unregistered and loses its access.",
+            f"\u201cAccept and Keep Access\u201d in that email within {timeout_text}, "
+            "otherwise the device will be unregistered and will lose internet access.",
             "If you did not register this device, use the Block or Unregister link in the email.",
         ]
     if code == AUTO_TRUSTED:

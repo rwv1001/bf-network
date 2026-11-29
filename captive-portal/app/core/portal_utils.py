@@ -87,6 +87,10 @@ def build_admin_set_password_url(approval_token: str) -> str:
 # ---------------------------------------------------------------------------
 
 def wifi_confirm_timeout_sec() -> int:
+    # Fallback is 120s if the env var is unset (unit tests, a bare Flask
+    # process). In deployment docker-compose and the installer default to
+    # 1200s (20 minutes). Do not "correct" this fallback to 1200: it would
+    # silently change the deadline for any process that is not given the env.
     raw = os.getenv('WIFI_CONFIRM_TIMEOUT_SEC', '120').strip()
     try:
         value = int(raw)
@@ -95,8 +99,43 @@ def wifi_confirm_timeout_sec() -> int:
     return value if value > 0 else 120
 
 
+def format_duration(seconds) -> str:
+    """Turn a number of seconds into plain English, e.g. '20 minutes', '2 minutes', '1 minute 30 seconds'."""
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        total = 0
+    if total < 0:
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+    if minutes:
+        parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+    if secs or not parts:
+        parts.append(f"{secs} second{'s' if secs != 1 else ''}")
+    return ' '.join(parts)
+
+
+def wifi_confirm_timeout_text(seconds=None) -> str:
+    """Human-readable length of the WiFi confirmation window (the enforced timeout)."""
+    if seconds is None:
+        seconds = wifi_confirm_timeout_sec()
+    return format_duration(seconds)
+
+
+def wifi_confirm_timeout_payload() -> dict:
+    """Fields to include in JSON so the page never has to guess the duration."""
+    return {
+        'confirm_timeout_text': wifi_confirm_timeout_text(),
+        'confirm_timeout_minutes': wifi_confirm_timeout_minutes(),
+    }
+
+
 def wifi_confirm_timeout_minutes() -> int:
-    """Return the WiFi confirmation timeout rounded up to whole minutes."""
+    """Whole minutes, rounded up. Prefer wifi_confirm_timeout_text() for display."""
     return max(1, int((wifi_confirm_timeout_sec() + 59) / 60))
 
 

@@ -744,25 +744,29 @@ def send_wifi_registration_confirmation(
         f"Network: {details_ssid}",
     ])
 
-    confirm_timeout_minutes = None
+    timeout_text = None
     if confirm_timeout_sec:
-        confirm_timeout_minutes = max(1, int((int(confirm_timeout_sec) + 59) / 60))
+        from core.portal_utils import format_duration
+        try:
+            timeout_text = format_duration(int(confirm_timeout_sec))
+        except (TypeError, ValueError):
+            timeout_text = None
 
     confirm_html = ""
     confirm_text = ""
     if confirm_url:
         timeout_note_html = ""
         timeout_note_text = ""
-        if confirm_timeout_minutes:
+        if timeout_text:
             timeout_note_html = (
                 f"<p style=\"margin-top: 10px; font-size: 14px;\">"
-                f"Please confirm within <strong>{confirm_timeout_minutes} minutes</strong> "
+                f"Please confirm within <strong>{timeout_text}</strong> "
                 f"to keep this device active. If you do not confirm, the device will be "
-                f"automatically blocked.</p>"
+                f"unregistered and will lose internet access.</p>"
             )
             timeout_note_text = (
-                f"Please confirm within {confirm_timeout_minutes} minutes to keep this device active. "
-                f"If you do not confirm, the device will be automatically blocked."
+                f"Please confirm within {timeout_text} to keep this device active. "
+                f"If you do not confirm, the device will be unregistered and will lose internet access."
             )
         reject_btn_html = ""
         reject_btn_text = ""

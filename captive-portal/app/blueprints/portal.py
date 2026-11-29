@@ -66,7 +66,7 @@ from core.portal_utils import (
     build_portal_url, build_confirm_url, build_reject_url,
     build_set_password_url, build_unregister_url, enforce_wifi_confirmation,
     get_portal_base_url, portal_host_mismatch, set_wifi_confirmation,
-    wifi_confirm_timeout_minutes,
+    wifi_confirm_timeout_payload, wifi_confirm_timeout_text,
 )
 from core.user_utils import (
     default_vlan_for_user, email_domain, get_effective_vlans_for_user,
@@ -95,6 +95,13 @@ from security import limiter
 logger = logging.getLogger(__name__)
 
 portal_bp = Blueprint('portal', __name__)
+
+
+@portal_bp.context_processor
+def _wifi_confirm_timeout_ctx():
+    """Every portal template can show the live confirmation window, never a hardcoded 2."""
+    return wifi_confirm_timeout_payload()
+
 
 KEA_SOCKET = os.getenv('KEA_CONTROL_SOCKET', '/kea/sockets/kea4-ctrl-socket')
 
@@ -737,12 +744,15 @@ def api_device_status():
         # it does not by itself mean the asynchronous switch ACL has cleared.
         verified = _access_enforcement_cleared(mac_address)
         logger.debug("Device %s access flag is true; enforcement cleared=%s", mac_address, verified)
-        return jsonify({
+        resp_data = {
             'status': 'accessible' if verified else 'pending',
             'access_verified': verified,
             'user_home_url': build_portal_url(url_for('portal.user_home')) if verified else None,
             'ownership_validated': bool(device.ownership_validated),
-        })
+        }
+        if not device.ownership_validated:
+            resp_data.update(wifi_confirm_timeout_payload())
+        return jsonify(resp_data)
 
     if device.internet_accessible is False:
         logger.debug(f"Device {mac_address} has access_refused")
@@ -792,7 +802,7 @@ def api_device_status():
                 'ownership_validated': bool(device.ownership_validated),
             }
             if not device.ownership_validated:
-                resp_data['confirm_timeout_minutes'] = wifi_confirm_timeout_minutes()
+                resp_data.update(wifi_confirm_timeout_payload())
             return jsonify(resp_data)
 
     logger.debug(f"Device {mac_address} is still in 'pending' state")
@@ -938,6 +948,9 @@ def registration_status():
             'expected_ssid': get_ssid_for_vlan(device.assigned_vlan) or expected_ssid,
             'network_mismatch': network_mismatch,
         }
+        if device.registration_status == 'registered' and not device.ownership_validated:
+            payload['needs_ownership_confirmation'] = True
+            payload.update(wifi_confirm_timeout_payload())
         if device.registration_status == 'blocked':
             if device.user and device.user.blocked:
                 payload['reason'] = 'The administrator has blocked you from connecting any devices.'
@@ -1137,7 +1150,6 @@ def register():
                     wired_vlan_options=wired_vlan_options,
                     detected_vlan=detected_vlan,
                     user_home_url=build_portal_url(url_for('portal.user_home')),
-                    confirm_timeout_minutes=wifi_confirm_timeout_minutes(),
                 )
             # Pending / unvalidated device: fall through to the normal
             # registration form so authentication and approval must complete.
@@ -1762,7 +1774,7 @@ def register():
                 'needs_ownership_confirmation': _needs_confirm,
             }
             if _needs_confirm:
-                _resp['confirm_timeout_minutes'] = wifi_confirm_timeout_minutes()
+                _resp.update(wifi_confirm_timeout_payload())
             return jsonify(_resp)
         return redirect(url_for('portal.registered_success'))
 
@@ -1888,7 +1900,7 @@ def preview_registration_outcome():
     items = registration_outcome_items(
         decision.code,
         network=network,
-        timeout_minutes=wifi_confirm_timeout_minutes(),
+        timeout_text=wifi_confirm_timeout_text(),
         email_domain=provider['domain'] if provider else None,
         domain_password=bool(provider),
     )
