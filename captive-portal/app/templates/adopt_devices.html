@@ -60,6 +60,7 @@
         color: #8B0000;
         font-size: 12px;
         min-height: 14px;
+        display: none;
     }
 
     .adopt-fixed {
@@ -208,7 +209,7 @@
                         <option value="Desktop">Desktop</option>
                         <option value="Other">Other</option>
                     </select>
-                    <input type="text" name="device_type_other" class="adopt-other" placeholder="If other, describe" maxlength="100" data-adopt-other>
+                    <input type="text" name="device_type_other" class="adopt-other" placeholder="If other, describe" maxlength="50" data-adopt-other hidden disabled>
                     <div class="adopt-error" data-adopt-error>Describe the device type for Other.</div>
                     <label class="adopt-fixed">
                         <input type="checkbox" name="fixed_ip" value="1">
@@ -245,6 +246,8 @@
         const update = () => {
             const selectedValue = (select.value || '').trim();
             const isOther = selectedValue.toLowerCase() === 'other';
+            other.hidden = !isOther;
+            other.disabled = !isOther;
             other.required = isOther;
             if (!isOther) {
                 other.value = '';
@@ -258,7 +261,12 @@
                 submitButton.disabled = !hasSelection || (isOther && !hasOtherText);
             }
         };
-        select.addEventListener('change', update);
+        select.addEventListener('change', () => {
+            update();
+            if ((select.value || '').trim().toLowerCase() === 'other') {
+                other.focus();
+            }
+        });
         other.addEventListener('input', update);
         update();
     });

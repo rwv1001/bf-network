@@ -404,13 +404,36 @@ def _replug_switch_port_for_mac(mac_address):
         return False
 
 
+_DEVICE_TYPE_MAX_LEN = 50
+
+
+def _normalize_device_type_text(value):
+    return re.sub(r'\s+', ' ', (value or '').strip())[:_DEVICE_TYPE_MAX_LEN]
+
+
+def _resolve_submitted_device_type(form=None):
+    """Return (stored_device_type, error_message) from a registration-style form."""
+    src = form if form is not None else request.form
+    raw = (src.get('device_type') or '').strip()
+    other = _normalize_device_type_text(src.get('device_type_other'))
+    if raw.lower() == 'other':
+        if not other:
+            return '', 'Please specify the device type when selecting Other.'
+        return other, None
+    if not raw:
+        return '', 'Please select a device type.'
+    return _normalize_device_type_text(raw), None
+
+
 def _build_prefill_from_request():
+    src = request.form if request.method == 'POST' else request.args
     return {
-        'email':        request.args.get('email', '').strip(),
-        'first_name':   request.args.get('first_name', '').strip(),
-        'last_name':    request.args.get('last_name', '').strip(),
-        'phone_number': request.args.get('phone_number', '').strip(),
-        'device_type':  request.args.get('device_type', '').strip(),
+        'email':             (src.get('email') or '').strip(),
+        'first_name':        (src.get('first_name') or '').strip(),
+        'last_name':         (src.get('last_name') or '').strip(),
+        'phone_number':      (src.get('phone_number') or '').strip(),
+        'device_type':       (src.get('device_type') or '').strip(),
+        'device_type_other': (src.get('device_type_other') or '').strip(),
     }
 
 
@@ -1199,7 +1222,7 @@ def register():
         first_name   = (request.form.get('first_name')   or '').strip()
         last_name    = (request.form.get('last_name')    or '').strip()
         phone_number = (request.form.get('phone_number') or '').strip()
-        device_type  = (request.form.get('device_type')  or '').strip()
+        device_type, device_type_error = _resolve_submitted_device_type()
         password_input = (request.form.get('network_password') or '').strip()
 
         if reassignment:
@@ -1243,6 +1266,18 @@ def register():
 
         if not email or '@' not in email:
             msg = 'A valid email address is required.'
+            if is_ajax:
+                return jsonify({'status': 'error', 'message': msg}), 400
+            flash(msg, 'error')
+            return render_template(
+                'register.html', prefill=prefill,
+                detected_mac=mac_address, detected_ip=ip_address,
+                wired_vlan_required=is_wired_unregistered,
+                wired_vlan_options=wired_vlan_options,
+            )
+
+        if device_type_error:
+            msg = device_type_error
             if is_ajax:
                 return jsonify({'status': 'error', 'message': msg}), 400
             flash(msg, 'error')
@@ -2693,7 +2728,7 @@ def adopt_device():
             device_label = device_type_other
         else:
             device_label = device_type_raw
-    device_label = re.sub(r'\s+', ' ', device_label).strip()[:100]
+    device_label = _normalize_device_type_text(device_label)
 
     if not mac_address or not vlan_id:
         flash('Missing device details for adoption.', 'error')

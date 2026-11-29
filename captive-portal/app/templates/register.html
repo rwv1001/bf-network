@@ -42,6 +42,9 @@
     .validation-box.hidden {
         display: none;
     }
+    #device_type_other {
+        margin-top: 10px;
+    }
 </style>
 {% if show_wait %}
 <div class="alert alert-info" id="wait-status" style="text-align: center;">
@@ -148,16 +151,23 @@
       </div>
 
       <div class="form-group">
+          {% set known_device_types = ['laptop', 'phone', 'tablet', 'desktop', 'iot'] %}
+          {% set dt = (prefill.device_type if prefill else '')|default('', true)|trim %}
+          {% set dt_other = (prefill.device_type_other if prefill else '')|default('', true)|trim %}
+          {% set dt_lower = dt|lower %}
+          {% set is_other = dt_lower == 'other' or (dt and dt_lower not in known_device_types) %}
+          {% set other_text = dt_other if dt_lower == 'other' else (dt if is_other else '') %}
           <label for="device_type">Device Type <span class="required">*</span></label>
           <select id="device_type" name="device_type" required>
               <option value="">-- Select Device Type --</option>
-              <option value="laptop" {% if prefill and prefill.device_type == 'laptop' %}selected{% endif %}>Laptop</option>
-              <option value="phone" {% if prefill and prefill.device_type == 'phone' %}selected{% endif %}>Phone</option>
-              <option value="tablet" {% if prefill and prefill.device_type == 'tablet' %}selected{% endif %}>Tablet</option>
-              <option value="desktop" {% if prefill and prefill.device_type == 'desktop' %}selected{% endif %}>Desktop Computer</option>
-              <option value="iot" {% if prefill and prefill.device_type == 'iot' %}selected{% endif %}>IoT Device</option>
-              <option value="other" {% if prefill and prefill.device_type == 'other' %}selected{% endif %}>Other</option>
+              <option value="laptop" {% if dt_lower == 'laptop' %}selected{% endif %}>Laptop</option>
+              <option value="phone" {% if dt_lower == 'phone' %}selected{% endif %}>Phone</option>
+              <option value="tablet" {% if dt_lower == 'tablet' %}selected{% endif %}>Tablet</option>
+              <option value="desktop" {% if dt_lower == 'desktop' %}selected{% endif %}>Desktop Computer</option>
+              <option value="iot" {% if dt_lower == 'iot' %}selected{% endif %}>IoT Device</option>
+              <option value="other" {% if is_other %}selected{% endif %}>Other</option>
           </select>
+          <input type="text" name="device_type_other" id="device_type_other" value="{{ other_text }}" maxlength="50" placeholder="Specify device type" autocomplete="off"{% if is_other %} required{% else %} hidden disabled{% endif %}>
           <small style="color: #666; display: block; margin-top: 5px;">
               What type of device are you registering?
           </small>
@@ -318,6 +328,58 @@ document.addEventListener('DOMContentLoaded', function() {
         return mfaFlowActive || !!document.getElementById('mfaPrompt');
     }
 
+    const knownDeviceTypes = new Set(['laptop', 'phone', 'tablet', 'desktop', 'iot']);
+
+    function selectedDeviceType() {
+        const select = document.getElementById('device_type');
+        return select ? select.value.trim() : '';
+    }
+
+    function syncDeviceTypeOther(opts) {
+        const other = document.getElementById('device_type_other');
+        if (!other) {
+            return;
+        }
+        const isOther = selectedDeviceType().toLowerCase() === 'other';
+        other.hidden = !isOther;
+        other.disabled = !isOther;
+        other.required = isOther;
+        if (!isOther) {
+            other.value = '';
+        } else if (opts && opts.focus) {
+            other.focus();
+        }
+    }
+
+    function setDeviceTypePrefill(value) {
+        const raw = (value || '').trim();
+        const select = document.getElementById('device_type');
+        const other = document.getElementById('device_type_other');
+        if (!select) {
+            return;
+        }
+        if (!raw) {
+            select.value = '';
+            syncDeviceTypeOther();
+            return;
+        }
+        if (knownDeviceTypes.has(raw.toLowerCase())) {
+            select.value = raw.toLowerCase();
+            syncDeviceTypeOther();
+            return;
+        }
+        select.value = 'other';
+        if (other) {
+            other.value = raw.toLowerCase() === 'other' ? '' : raw.slice(0, 50);
+        }
+        syncDeviceTypeOther();
+    }
+
+    const deviceTypeSelect = document.getElementById('device_type');
+    if (deviceTypeSelect) {
+        deviceTypeSelect.addEventListener('change', () => syncDeviceTypeOther({ focus: true }));
+    }
+
     const fieldValidators = [
         {
             id: 'email',
@@ -327,7 +389,18 @@ document.addEventListener('DOMContentLoaded', function() {
         {
             id: 'device_type',
             message: 'Device type must be selected.',
-            isValid: () => document.getElementById('device_type').value.trim() !== ''
+            isValid: () => selectedDeviceType() !== ''
+        },
+        {
+            id: 'device_type_other',
+            message: 'Please specify the device type when selecting Other.',
+            isValid: () => {
+                if (selectedDeviceType().toLowerCase() !== 'other') {
+                    return true;
+                }
+                const other = document.getElementById('device_type_other');
+                return !!(other && other.value.trim());
+            }
         },
         {
             id: 'usage_policy',
@@ -542,7 +615,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     document.getElementById('first_name').value = currentPrefill.first_name;
                     document.getElementById('last_name').value = currentPrefill.last_name;
                     document.getElementById('phone_number').value = currentPrefill.phone_number;
-                    document.getElementById('device_type').value = currentPrefill.device_type;
+                    setDeviceTypePrefill(currentPrefill.device_type);
                     switchToStep2();
                     form.style.display = 'block';
                     registerBtn.disabled = false;
