@@ -69,8 +69,12 @@ from core.portal_utils import (
     wifi_confirm_timeout_minutes,
 )
 from core.user_utils import (
-    default_vlan_for_user, get_effective_vlans_for_user,
+    default_vlan_for_user, email_domain, get_effective_vlans_for_user,
     load_domain_policy_map,
+)
+from core.registration_outcome import (
+    ADMIN_APPROVAL, AUTO_CONFIRM, AUTO_TRUSTED, PASSWORD_ADMIN, PASSWORD_AUTO,
+    decide_registration_outcome, registration_outcome_items,
 )
 from core.vlan_utils import (
     get_ssid_for_vlan, get_vlan_map, get_wired_assignable_entries,
@@ -423,6 +427,21 @@ def _resolve_submitted_device_type(form=None):
     if not raw:
         return '', 'Please select a device type.'
     return _normalize_device_type_text(raw), None
+
+
+def _wired_vlan_from_request(mac_address):
+    """Wired VLAN chosen on the form, else the device's stored wired target (or None)."""
+    wired_vlan_id = None
+    raw = (request.form.get('wired_vlan_id') or '').strip()
+    try:
+        wired_vlan_id = int(raw)
+    except ValueError:
+        pass
+    if not wired_vlan_id:
+        dev = Device.query.filter_by(mac_address=mac_address).first()
+        if dev and dev.wired_target_vlan:
+            wired_vlan_id = dev.wired_target_vlan
+    return wired_vlan_id
 
 
 def _build_prefill_from_request():
@@ -1244,15 +1263,7 @@ def register():
 
         wired_vlan_id = None
         if is_wired_unregistered:
-            raw = (request.form.get('wired_vlan_id') or '').strip()
-            try:
-                wired_vlan_id = int(raw)
-            except ValueError:
-                pass
-            if not wired_vlan_id:
-                _dev_for_vlan = Device.query.filter_by(mac_address=mac_address).first()
-                if _dev_for_vlan and _dev_for_vlan.wired_target_vlan:
-                    wired_vlan_id = _dev_for_vlan.wired_target_vlan
+            wired_vlan_id = _wired_vlan_from_request(mac_address)
             if not wired_vlan_id or wired_vlan_id not in get_wired_assignable_vlan_ids():
                 msg = 'Please select a valid wired VLAN.'
                 if is_ajax:
@@ -1363,8 +1374,24 @@ def register():
             device.confirmation_deadline = None
             open_ownership(mac_address, user.id, commit=True)
 
+        # One decision for blocked / password / approval / confirmation. The same
+        # function drives the read-only /register/preview-outcome endpoint, so the
+        # "What happens next?" box cannot drift from what happens here.
+        domain_policy_map = load_domain_policy_map()
+        effective_allowed, _ = get_effective_vlans_for_user(user, domain_policy_map)
+        decision = decide_registration_outcome(
+            selected_vlan=selected_vlan,
+            effective_allowed=effective_allowed,
+            vlan_requires_password=bool(selected_vlan and vlan_requires_password(selected_vlan)),
+            ownership_validated=bool(device.ownership_validated),
+            reassignment=bool(reassignment),
+            user_blocked=bool(user.blocked),
+            require_approval_every_device=bool(user.require_approval_every_device),
+            password_approval_mode=user.network_password_approval_mode,
+        )
+
         # Blocked-user check
-        if user.blocked:
+        if decision.blocked:
             device.assigned_vlan = selected_vlan or detected_vlan
             set_internet_blocked(device, True, commit=True)
             _msg = 'The administrator has blocked you from connecting any devices to the internet.'
@@ -1373,7 +1400,7 @@ def register():
             return redirect(url_for('portal.request_rejected', reason=_msg))
 
         # Password-required VLAN handling (spec 4b.ii.1)
-        if selected_vlan and vlan_requires_password(selected_vlan) and (reassignment or not device.ownership_validated):
+        if decision.password_required:
             from domain_auth import get_provider_for_email, start_device_login, verify_domain_credentials
             provider = get_provider_for_email(email)
             auth_method = (request.form.get('auth_method') or '').strip().lower()
@@ -1555,19 +1582,8 @@ def register():
                 device.ownership_validated = True
                 db.session.commit()
 
-        # Approval check (spec steps 4/5)
-        domain_policy_map = load_domain_policy_map()
-        effective_allowed, _ = get_effective_vlans_for_user(user, domain_policy_map)
-        needs_approval = bool(selected_vlan and selected_vlan not in effective_allowed)
-        # Reassignments must also honour explicit account-level approval policy.
-        # A user allowed onto a VLAN is not necessarily exempt from a manual
-        # review of every device or an admin-required password approval mode.
-        if reassignment:
-            needs_approval = needs_approval or bool(
-                user.require_approval_every_device
-                or (selected_vlan and vlan_requires_password(selected_vlan)
-                    and user.network_password_approval_mode == 'admin_required')
-            )
+        # Approval check (spec steps 4/5): decided above by decide_registration_outcome()
+        needs_approval = decision.needs_approval
 
         if needs_approval:
             RegistrationRequest.query.filter(
@@ -1701,6 +1717,12 @@ def register():
         db.session.commit()
 
         unregister_url = build_unregister_url(device.unregister_token)
+        if bool(device.ownership_validated) == decision.needs_confirmation:
+            logger.warning(
+                "Registration outcome drift for %s: decision.needs_confirmation=%s "
+                "but device.ownership_validated=%s",
+                mac_address, decision.needs_confirmation, device.ownership_validated,
+            )
         if not device.ownership_validated:
             confirm_url, reject_url, confirm_timeout_sec = set_wifi_confirmation(device)
         else:
@@ -1780,6 +1802,97 @@ def register():
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Registration outcome preview ("What happens next?" box)
+# ---------------------------------------------------------------------------
+
+def _preview_response(code, items=None):
+    resp = jsonify({'outcome': code, 'items': items or []})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@portal_bp.route('/register/preview-outcome', methods=['POST'])
+# CSRF-protected like every other POST (the form's csrf_token is sent). Read-only:
+# it never writes to the database, sends email or contacts a switch/Kea.
+# override_defaults keeps typing-driven previews out of the shared hourly bucket.
+@limiter.limit("30 per minute", override_defaults=True)
+def preview_registration_outcome():
+    """
+    Describe what /register will do for the entered email on this device's network.
+
+    Input: email, wired_vlan_id (wired only). Everything else (MAC, network,
+    reassignment, existing device) is resolved server-side exactly as register()
+    does it. Output: {outcome, items}; only the outcome and its text are returned.
+    The user list is never sent to the browser. Anything that cannot be described
+    precisely (blocked user, no network, bad input) returns outcome "unknown" and
+    no items, which the page renders as its generic text.
+    """
+    mac_address = get_client_mac()
+    ip_address = get_client_ip()
+    email = (request.form.get('email') or '').strip().lower()
+    if not mac_address or '@' not in email or not email_domain(email):
+        return _preview_response('unknown')
+
+    connection_type, detected_vlan, ssid = detect_connection_type(ip_address)
+    is_wired_unregistered = (
+        connection_type == 'wired' and detected_vlan == get_wired_unregistered_vlan_id()
+    )
+    reassignment = _reassignment_intent(mac_address, detected_vlan)
+
+    user = User.query.filter_by(email=email).first()
+    device = Device.query.filter_by(mac_address=mac_address).first()
+    ownership = get_active_ownership(mac_address) if device else None
+
+    if reassignment:
+        owner = User.query.get(ownership.user_id) if ownership and ownership.user_id else None
+        if not owner or email != (owner.email or '').lower():
+            return _preview_response('unknown')
+
+    if is_wired_unregistered:
+        selected_vlan = _wired_vlan_from_request(mac_address)
+        if not selected_vlan or selected_vlan not in get_wired_assignable_vlan_ids():
+            return _preview_response('unknown')
+    else:
+        selected_vlan = detected_vlan
+
+    # A user who does not exist yet is evaluated with domain policy only; the
+    # transient stub is never added to the session.
+    subject = user or User(email=email)
+    effective_allowed, _ = get_effective_vlans_for_user(subject, load_domain_policy_map())
+    # Mirrors register(): ownership validation carries over only for the same owner.
+    validated = bool(
+        device and device.ownership_validated and ownership and user
+        and ownership.user_id == user.id
+    )
+    decision = decide_registration_outcome(
+        selected_vlan=selected_vlan,
+        effective_allowed=effective_allowed,
+        vlan_requires_password=bool(selected_vlan and vlan_requires_password(selected_vlan)),
+        ownership_validated=validated,
+        reassignment=bool(reassignment),
+        user_blocked=bool(user and user.blocked),
+        require_approval_every_device=bool(user and user.require_approval_every_device),
+        password_approval_mode=user.network_password_approval_mode if user else None,
+    )
+    if decision.code not in {AUTO_CONFIRM, AUTO_TRUSTED, PASSWORD_AUTO,
+                             ADMIN_APPROVAL, PASSWORD_ADMIN}:
+        # blocked / no network: do not reveal account state, show generic text
+        return _preview_response('unknown')
+
+    from domain_auth import get_provider_for_email
+    provider = get_provider_for_email(email)
+    network = ssid if connection_type == 'wifi' and ssid else label_for_vlan(selected_vlan, get_vlan_map())
+    items = registration_outcome_items(
+        decision.code,
+        network=network,
+        timeout_minutes=wifi_confirm_timeout_minutes(),
+        email_domain=provider['domain'] if provider else None,
+        domain_password=bool(provider),
+    )
+    return _preview_response(decision.code, items)
 
 
 @portal_bp.route('/status')

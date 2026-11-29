@@ -45,7 +45,14 @@
     #device_type_other {
         margin-top: 10px;
     }
+    .info-box.hidden {
+        display: none;
+    }
+    #outcomeBox.loading {
+        opacity: 0.6;
+    }
 </style>
+<noscript><style>.info-box.hidden { display: block; }</style></noscript>
 {% if show_wait %}
 <div class="alert alert-info" id="wait-status" style="text-align: center;">
     <strong>Please wait while we are connecting you...</strong>
@@ -228,9 +235,9 @@
         <ul id="validationList"></ul>
     </div>
 
-    <div class="info-box">
+    <div class="info-box hidden" id="outcomeBox" aria-live="polite">
         <strong>What happens next?</strong>
-        <ul style="margin: 10px 0 0 20px;">
+        <ul style="margin: 10px 0 0 20px;" id="outcomeList">
             <li>If you&rsquo;re pre-registered, you&rsquo;ll get immediate or verified access</li>
             <li>If not, an administrator will review your request and contact you if necessary</li>
             <li>Once the registration of your device has been approved (either automatically or by the administrator), you will be emailed to say your registration has been successful.</li>
@@ -454,6 +461,71 @@ document.addEventListener('DOMContentLoaded', function() {
         } else {
             validationBox.classList.remove('hidden');
         }
+        refreshOutcomeBox(allValid);
+    }
+
+    // "What happens next?" box: only shown once every required field is valid, and
+    // worded by the server for the entered email on this network. Only the email
+    // (and wired VLAN) is sent; the server never returns user or domain lists.
+    const outcomeBox = document.getElementById('outcomeBox');
+    const outcomeList = document.getElementById('outcomeList');
+    const outcomeGenericHtml = outcomeList ? outcomeList.innerHTML : '';
+    const outcomePreviewUrl = "{{ url_for('portal.preview_registration_outcome') }}";
+    let outcomeTimer = null;
+    let outcomeSeq = 0;
+    let outcomeKey = '';
+
+    function setOutcomeItems(items) {
+        if (!items || !items.length) {
+            outcomeList.innerHTML = outcomeGenericHtml;
+            return;
+        }
+        outcomeList.textContent = '';
+        items.forEach((text) => {
+            const li = document.createElement('li');
+            li.textContent = text;
+            outcomeList.appendChild(li);
+        });
+    }
+
+    function refreshOutcomeBox(allValid) {
+        if (!outcomeBox) {
+            return;
+        }
+        if (!allValid) {
+            clearTimeout(outcomeTimer);
+            outcomeSeq++;
+            outcomeKey = '';
+            outcomeBox.classList.add('hidden');
+            return;
+        }
+        outcomeBox.classList.remove('hidden');
+        const email = (document.getElementById('email').value || '').trim().toLowerCase();
+        const vlan = wiredVlanSelect ? wiredVlanSelect.value.trim() : '';
+        const key = email + '|' + vlan;
+        if (key === outcomeKey) {
+            return;
+        }
+        outcomeKey = key;
+        clearTimeout(outcomeTimer);
+        const seq = ++outcomeSeq;
+        outcomeBox.classList.add('loading');
+        outcomeTimer = setTimeout(() => {
+            const fd = new FormData();
+            fd.set('csrf_token', form.querySelector('input[name="csrf_token"]').value);
+            fd.set('email', email);
+            if (vlan) fd.set('wired_vlan_id', vlan);
+            fetch(outcomePreviewUrl, {
+                method: 'POST',
+                body: fd,
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' }
+            })
+            .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+            .then(d => { if (seq === outcomeSeq) setOutcomeItems(d.items); })
+            .catch(() => { if (seq === outcomeSeq) setOutcomeItems(null); })
+            .finally(() => { if (seq === outcomeSeq) outcomeBox.classList.remove('loading'); });
+        }, 400);
     }
 
     ['input', 'change'].forEach((evt) => {
