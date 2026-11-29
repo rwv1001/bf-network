@@ -1,146 +1,58 @@
-<div id="devices-table-section">
+{% from 'partials/_table_macros.html' import sort_th, pager, table_controls with context %}
+<div id="devices-table-section" class="section-pane" {% if 'devices' in dashboard_hidden_sections %}style="display:none"{% endif %}>
 <div class="section-pane-header">
     <h2>&#128241; Registered Devices ({{ devices_total }})</h2>
 </div>
 <div class="section-pane-body">
-{% if wired_vlan_choices %}
-<form method="POST" action="{{ url_for('devices.change_devices_vlan') }}" style="margin: 10px 0 20px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <strong>Bulk wired VLAN change:</strong>
-    <select name="target_vlan" required style="padding: 6px 8px; border: 1px solid #ddd; border-radius: 4px;">
-        <option value="">Select VLAN</option>
-        {% for vlan in wired_vlan_choices %}
-        <option value="{{ vlan.vlan_id }}">{{ vlan.label }}</option>
-        {% endfor %}
-    </select>
-    <input type="text" name="mac_addresses" placeholder="MACs comma or space separated" required
-           style="min-width: 260px; padding: 6px 8px; border: 1px solid #ddd; border-radius: 4px;">
-    <button type="submit" class="btn btn-small">Apply</button>
-</form>
-{% endif %}
-
-<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; gap: 15px; flex-wrap: wrap;">
-    <form onsubmit="return searchTable('devices', this.devices_search.value);" style="display: flex; gap: 10px; align-items: center; flex: 1; min-width: 300px;">
-        <input type="text" name="devices_search" value="{{ devices_search }}" 
-               placeholder="Search devices..." 
-               style="flex: 1; padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-        <button type="submit" class="btn btn-small" style="white-space: nowrap;">Search</button>
-        {% if devices_search %}
-        <a href="#" onclick="return searchTable('devices', '');" class="btn btn-small" style="background: #999; white-space: nowrap;">Clear</a>
-        {% endif %}
-    </form>
-    <div style="display: flex; gap: 5px; align-items: center;">
-        <label for="devices_per_page" style="font-size: 14px; white-space: nowrap;">Show:</label>
-        <select name="devices_per_page" id="devices_per_page" onchange="changePerPage('devices', this.value)"
-                style="padding: 6px 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-            <option value="10" {% if devices_per_page == 10 %}selected{% endif %}>10</option>
-            <option value="25" {% if devices_per_page == 25 %}selected{% endif %}>25</option>
-            <option value="50" {% if devices_per_page == 50 %}selected{% endif %}>50</option>
-            <option value="100" {% if devices_per_page == 100 %}selected{% endif %}>100</option>
-        </select>
-    </div>
-</div>
+{{ table_controls('devices', devices_search, devices_per_page, 'Search devices...', devices_sort, devices_order) }}
 
 <div class="table-responsive">
 <table>
     <thead>
         <tr>
-            <th class="sortable {% if devices_sort == 'mac_address' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'mac_address');">
-                    MAC Address
-                    <span class="sort-arrow">{% if devices_sort == 'mac_address' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'ip_address' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'ip_address');">
-                    IP Address
-                    <span class="sort-arrow">{% if devices_sort == 'ip_address' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'device_name' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'device_name');">
-                    Device Type
-                    <span class="sort-arrow">{% if devices_sort == 'device_name' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'user_name' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'user_name');">
-                    Name
-                    <span class="sort-arrow">{% if devices_sort == 'user_name' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'user_email' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'user_email');">
-                    Email
-                    <span class="sort-arrow">{% if devices_sort == 'user_email' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'registration_status' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'registration_status');">
-                    Status
-                    <span class="sort-arrow">{% if devices_sort == 'registration_status' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'connection_type' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'connection_type');">
-                    Connection
-                    <span class="sort-arrow">{% if devices_sort == 'connection_type' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'ssid' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'ssid');">
-                    SSID
-                    <span class="sort-arrow">{% if devices_sort == 'ssid' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'switch_iface' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'switch_iface');">
-                    Switch Port
-                    <span class="sort-arrow">{% if devices_sort == 'switch_iface' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'first_seen' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'first_seen');">
-                    First Seen
-                    <span class="sort-arrow">{% if devices_sort == 'first_seen' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'last_seen' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'last_seen');">
-                    Last Seen
-                    <span class="sort-arrow">{% if devices_sort == 'last_seen' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if devices_sort == 'current_vlan' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('devices', 'current_vlan');">
-                    VLAN
-                    <span class="sort-arrow">{% if devices_sort == 'current_vlan' %}{{ '▼' if devices_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
+            {{ sort_th('devices', 'mac_address', 'MAC Address', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'ip_address', 'IP Address', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'device_name', 'Device Type', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'user_name', 'Name', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'user_email', 'Email', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'registration_status', 'Status', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'connection_type', 'Connection', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'ssid', 'SSID', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'switch_iface', 'Switch Port', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'first_seen', 'First Seen', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'last_seen', 'Last Seen', devices_sort, devices_order) }}
+            {{ sort_th('devices', 'current_vlan', 'VLAN', devices_sort, devices_order, title='Sort by the VLAN the device is on now') }}
+            <th>Notes</th>
             <th>Actions</th>
         </tr>
     </thead>
     <tbody>
-        {% for ownership, device, user in devices %}
-        <tr {% if device.registration_status == 'blocked' %}style="background: #ffebee;"{% endif %}>
+        {% for ownership, device, user, admin in devices %}
+            <tr id="device-row-{{ device.id }}"
+            data-connection="{{ device.connection_type or '' }}"
+            {% if device.registration_status == 'blocked' %}style="background: #ffebee;"{% endif %}>
             <td style="font-family: monospace; font-size: 12px;">{{ device.mac_address }}</td>
             <td style="font-family: monospace; font-size: 12px;">
                 {% if device.ip_address %}
-                    {{ device.ip_address }}
+                    {{ device.ip_address }}{% if device.fixed_ip %} <span style="font-size:13px;" title="Fixed IP">📌</span>{% endif %}
                 {% else %}
                     <em style="color: #999;">-</em>
                 {% endif %}
             </td>
-            <td>{{ device.device_name or '-' }}</td>
-            <td>
-                {% if user %}
+            <td class="dev-type">{{ device.device_name or '-' }}</td>
+            <td class="dev-owner">
+                {% if admin %}
+                    <span title="Admin">&#128274; {{ admin.username }}</span>
+                {% elif user %}
                     {{ user.first_name }} {{ user.last_name }}
                 {% else %}
                     <em style="color: #999;">Unknown</em>
                 {% endif %}
             </td>
-            <td>
-                {% if user %}
+            <td class="dev-email">
+                {% if admin %}
+                    {{ admin.email or '-' }}
+                {% elif user %}
                     {{ user.email }}
                 {% else %}
                     <em style="color: #999;">-</em>
@@ -158,7 +70,7 @@
             <td>
                 {% if device.connection_type == 'wifi' %}
                     📶 WiFi
-                {% elif device.connection_type == 'wired' or device.is_wired %}
+                {% elif device.connection_type == 'wired' %}
                     🔌 Wired
                 {% else %}
                     {{ device.connection_type or '-' }}
@@ -167,8 +79,8 @@
             <td>{{ device.ssid or '-' }}</td>
             <td style="font-family: monospace; font-size: 11px; white-space: nowrap;">
                 {% if device.switch_iface %}
-                    <span title="{% if device.switch_iface_seen_at %}Last seen: {{ device.switch_iface_seen_at.strftime('%Y-%m-%d %H:%M') }}{% else %}Switch port{% endif %}">
-                        {{ device.switch_iface }}
+                    <span title="{% if device.switch_host %}Switch: {{ device.switch_host }}{% endif %}{% if device.switch_iface_seen_at %} — Last seen: {{ device.switch_iface_seen_at | localtime }}{% endif %}">
+                        {% if device.switch_host %}<span style="color:#666;">{{ device.switch_host.split('.')[-1] }}:</span>{% endif %}{{ device.switch_iface }}
                     </span>
                 {% else %}
                     <em style="color: #999;">-</em>
@@ -176,84 +88,90 @@
             </td>
             <td style="font-size: 12px;">
                 {% if device.first_seen %}
-                    {{ device.first_seen.strftime('%Y-%m-%d %H:%M') }}
+                    {{ device.first_seen | localtime }}
                 {% else %}
                     <em style="color: #999;">-</em>
                 {% endif %}
             </td>
             <td style="font-size: 12px;">
                 {% if device.last_seen %}
-                    {{ device.last_seen.strftime('%Y-%m-%d %H:%M') }}
+                    {{ device.last_seen | localtime }}
                 {% else %}
                     <em style="color: #999;">-</em>
                 {% endif %}
             </td>
-            <td>VLAN {{ device.current_vlan }}</td>
+            <td class="dev-vlan" style="font-size:12px; line-height:1.35; white-space:nowrap;">
+                {% set _cur = device.current_vlan %}
+                {% set _asn = device.assigned_vlan %}
+                <div>Current: {% if _cur %}{{ _cur }}{% else %}<em style="color:#999;">—</em>{% endif %}</div>
+                <div{% if _asn and _cur and _asn != _cur %} style="color:#856404; font-weight:600;"{% endif %}>
+                    Assigned: {% if _asn %}{{ _asn }}{% else %}<em style="color:#999;">—</em>{% endif %}
+                </div>
+            </td>
+            <td style="font-size: 12px; max-width: 150px;">
+                {% if user and user.notes %}
+                    <span title="{{ user.notes }}" style="cursor: help;">
+                        {{ user.notes | truncate(40) }}
+                    </span>
+                {% else %}
+                    <em style="color: #999;">-</em>
+                {% endif %}
+            </td>
             <td>
+                <div class="action-stack">
                 {% if device.registration_status == 'registered' %}
-                <form method="POST" action="{{ url_for('devices.block_device', device_id=device.id) }}" style="display: inline;">
+                <form method="POST" action="{{ url_for('admin.devices.block_device', device_id=device.id) }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <button type="submit" class="btn btn-danger btn-small" 
+                    <button type="submit" class="btn btn-danger btn-small action-btn"
                             onclick="return confirm('Block this device? It will be moved to restricted VLAN.')">
-                        🚫 Block
+                        Block
                     </button>
                 </form>
                 {% elif device.registration_status == 'blocked' %}
-                <form method="POST" action="{{ url_for('devices.unblock_device', device_id=device.id) }}" style="display: inline;">
+                {% if user and user.blocked %}
+                <span class="action-btn" style="background:#ccc;color:#555;" title="Cannot unblock device while user is blocked">Blocked</span>
+                {% else %}
+                <form method="POST" action="{{ url_for('admin.devices.unblock_device', device_id=device.id) }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <button type="submit" class="btn btn-success btn-small">
-                        ✅ Unblock
+                    <button type="submit" class="btn btn-success btn-small action-btn">
+                        Unblock
                     </button>
                 </form>
                 {% endif %}
-                {% if device.connection_type == 'wired' and wired_vlan_choices %}
-                <form method="POST" action="{{ url_for('devices.change_device_vlan', device_id=device.id) }}" style="display: inline; margin-left: 5px;">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <select name="target_vlan" required style="padding: 4px 6px; font-size: 12px;">
-                        {% for vlan in wired_vlan_choices %}
-                        <option value="{{ vlan.vlan_id }}" {% if device.current_vlan == vlan.vlan_id %}selected{% endif %}>
-                            {{ vlan.label }}
-                        </option>
-                        {% endfor %}
-                    </select>
-                    <button type="submit" class="btn btn-small" style="padding: 4px 8px;">Change VLAN</button>
-                </form>
                 {% endif %}
-                <form method="POST" action="{{ url_for('devices.delete_device', device_id=device.id) }}" style="display: inline; margin-left: 5px;">
+                <form method="POST" action="{{ url_for('admin.devices.delete_device', device_id=device.id) }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <button type="submit" class="btn btn-small" 
-                            style="background: #999;"
+                    <button type="submit" class="btn btn-small action-btn"
+                            style="background:#6c757d;"
                             onclick="return confirm('Delete this device? It will be disconnected from the network.')">
-                        🗑️ Delete
+                        Delete
                     </button>
                 </form>
                 {% if current_user.can_manage_users %}
-                <button onclick="showReassignDeviceForm({{ device.id }}, '{{ device.mac_address }}')" class="btn btn-small" style="background: #4a7c59; margin-left: 5px;">&#8599; Reassign</button>
+                <button type="button"
+                        class="btn btn-small reassign-btn action-btn"
+                        style="background:#4a7c59;"
+                        data-id="{{ device.id }}"
+                        data-mac="{{ device.mac_address }}"
+                        data-vlan="{{ device.assigned_vlan or device.current_vlan or '' }}"
+                        data-owner="{% if admin %}admin:{{ admin.id }}{% elif user %}user:{{ user.id }}{% endif %}"
+                        data-connection="{{ device.connection_type or '' }}"
+                        data-name="{{ device.device_name or '' }}">Reassign</button>
                 {% endif %}
+                {% if device.registration_status == 'registered' %}
+                <button type="button" onclick="showFixedIpDialog({{ device.id }}, '{{ device.mac_address }}', '{{ device.fixed_ip or '' }}', {{ device.current_vlan or 0 }}, '{{ device.ip_address or '' }}')"
+                        class="btn btn-small action-btn" style="background:#1565c0;" title="Set or clear a fixed IP reservation">Fixed IP</button>
+                {% endif %}
+                </div>
             </td>
         </tr>
+        {% else %}
+        <tr><td colspan="14" style="text-align:center; color:#666; padding:16px;">No matching devices.</td></tr>
         {% endfor %}
     </tbody>
 </table>
 </div>
 
-{% include 'partials/lease_stats.html' %}
-
-{% if devices_pages > 1 %}
-<div style="display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
-    {% if devices_page > 1 %}
-    <a href="#" onclick="return changeTablePage('devices', 1);" class="btn btn-small">« First</a>
-    <a href="#" onclick="return changeTablePage('devices', {{ devices_page - 1 }});" class="btn btn-small">‹ Prev</a>
-    {% endif %}
-    
-    <span style="padding: 8px 15px; background: #f5f5f5; border-radius: 4px; font-size: 14px;">
-        Page {{ devices_page }} of {{ devices_pages }}
-    </span>
-    
-    {% if devices_page < devices_pages %}
-    <a href="#" onclick="return changeTablePage('devices', {{ devices_page + 1 }});" class="btn btn-small">Next ›</a>
-    <a href="#" onclick="return changeTablePage('devices', {{ devices_pages }});" class="btn btn-small">Last »</a>
-    {% endif %}
+{{ pager('devices', devices_page, devices_pages) }}
 </div>
-{% endif %}
-</div></div>
+</div>

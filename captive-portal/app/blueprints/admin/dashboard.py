@@ -18,12 +18,13 @@ import secrets
 import threading
 import re
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from flask import (
-    Blueprint, abort, flash, jsonify, redirect,
+    Blueprint, abort, flash, jsonify, make_response, redirect,
     render_template, request, url_for,
 )
+from markupsafe import Markup, escape
 from flask_login import current_user, login_required
 from sqlalchemy import text
 
@@ -110,54 +111,141 @@ def _replug_switch_port_for_mac(mac_address):
 
 
 # ---------------------------------------------------------------------------
-# Main dashboard
+# Dashboard table helpers (sort / order / page / search → SQL)
 # ---------------------------------------------------------------------------
+#
+# Each sortable table has an allow-list of sort keys that matches the sortable
+# headers in templates/partials/<table>_table.html. A key maps to a SQL
+# expression (never a Python @property), the order is validated, and the
+# ORDER BY is applied before OFFSET/LIMIT, with a unique tie-breaker so rows
+# cannot repeat or vanish between pages.
 
-@dashboard_bp.route('', strict_slashes=False)
-@login_required
-def index():
-    """Admin dashboard with pending requests, users, registered devices, unregistered devices."""
-    from core.switch import get_switch_hosts
-    if not (current_user.can_manage_users or current_user.can_manage_vlans
-            or current_user.can_view_traffic or current_user.can_manage_admins):
-        return redirect(url_for('admin.manage_admins.no_permissions'))
+DASH_TABLES = ('pending', 'unregistered', 'users', 'devices')
+DASH_FRAGMENT_TEMPLATES = {t: f'partials/{t}_table.html' for t in DASH_TABLES}
+DASH_MAX_PER_PAGE = 500
 
-    if not current_user.can_manage_users:
-        if current_user.can_manage_vlans:
-            return redirect(url_for('admin.vlans.vlan_config'))
-        if current_user.can_view_traffic:
-            return redirect(url_for('admin.traffic.traffic'))
-        if current_user.can_manage_admins:
-            return redirect(url_for('admin.manage_admins.manage_admins'))
 
-    # ── Pagination / search params ────────────────────────────────────────────
-    pending_page     = request.args.get('pending_page',     1,    type=int)
-    pending_per_page = request.args.get('pending_per_page', 25,   type=int)
-    pending_search   = request.args.get('pending_search',   '',   type=str).strip().lower()
-    pending_sort     = request.args.get('pending_sort',     'submitted_at')
-    pending_order    = request.args.get('pending_order',    'desc')
+def _dash_int_arg(name, default, minimum=1, maximum=None):
+    value = request.args.get(name, default, type=int)
+    if value is None:
+        value = default
+    value = max(value, minimum)
+    return min(value, maximum) if maximum else value
 
-    users_page     = request.args.get('users_page',     1,    type=int)
-    users_per_page = request.args.get('users_per_page', 25,   type=int)
-    users_search   = request.args.get('users_search',   '',   type=str).strip().lower()
-    users_sort     = request.args.get('users_sort',     'email')
-    users_order    = request.args.get('users_order',    'asc')
 
-    devices_page     = request.args.get('devices_page',     1,    type=int)
-    devices_per_page = request.args.get('devices_per_page', 25,   type=int)
-    devices_search   = request.args.get('devices_search',   '',   type=str).strip().lower()
-    devices_sort     = request.args.get('devices_sort',     'first_seen')
-    devices_order    = request.args.get('devices_order',    'desc')
+def _dash_order_arg(name, default):
+    value = request.args.get(name, default)
+    return value if value in ('asc', 'desc') else default
 
-    unregistered_sort  = request.args.get('unregistered_sort',  'last_seen')
-    unregistered_order = request.args.get('unregistered_order', 'desc')
 
-    # ── Pending requests ──────────────────────────────────────────────────────
+def _dash_sort_arg(name, allowed, default):
+    value = request.args.get(name, default)
+    return value if value in allowed else default
+
+
+def _dash_paginate(query, page, per_page):
+    """Count, clamp the page into range, and return (rows, page, pages, total)."""
+    total = query.count()
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(max(page, 1), pages)
+    rows = query.offset((page - 1) * per_page).limit(per_page).all()
+    return rows, page, pages, total
+
+
+def _dash_order_by(query, expr, order, *tiebreakers):
+    """ORDER BY expr (NULLs always last), then the tie-breakers (same direction)."""
+    direction = (lambda c: c.desc()) if order == 'desc' else (lambda c: c.asc())
+    cols = [direction(expr).nulls_last()] + [direction(t) for t in tiebreakers]
+    return query.order_by(*cols)
+
+
+def _ci(column):
+    """Case-insensitive text sort expression."""
+    return db.func.lower(column)
+
+
+def _ip_sort_key(ip_expr):
+    """Sort key for an IP-string expression.
+
+    On PostgreSQL (production) IPv4 strings are cast to inet so 10.8.3.1 sorts
+    before 10.8.21.6; anything that doesn't look like IPv4 yields NULL (sorted last)
+    instead of making the cast raise. Other databases fall back to plain text order.
+    """
+    try:
+        dialect = db.session.get_bind().dialect.name
+    except Exception:
+        dialect = ''
+    if dialect == 'postgresql':
+        from sqlalchemy.dialects.postgresql import INET
+        return db.case(
+            (ip_expr.op('~')(r'^[0-9]{1,3}(\.[0-9]{1,3}){3}$'), db.cast(ip_expr, INET)),
+            else_=None,
+        )
+    return ip_expr
+
+
+def _dash_url(**overrides):
+    """URL of the dashboard keeping every table's current params, with overrides
+    applied. Empty / None values remove the param. Used by the table templates so
+    each link carries the state of all the *other* tables too."""
+    args = request.args.to_dict(flat=True)
+    args.pop('ajax_table', None)
+    for key, value in overrides.items():
+        if value is None or value == '':
+            args.pop(key, None)
+        else:
+            args[key] = value
+    query = urlencode(args)
+    base = url_for('admin.dashboard.index')
+    return f'{base}?{query}' if query else base
+
+
+def _dash_hidden(table):
+    """Hidden <input>s for every current query param except this table's own,
+    so a no-JS GET form (search / per-page) doesn't reset the other tables."""
+    prefix = f'{table}_'
+    return Markup(''.join(
+        f'<input type="hidden" name="{escape(k)}" value="{escape(v)}">'
+        for k, v in request.args.items()
+        if k != 'ajax_table' and not k.startswith(prefix)
+    ))
+
+
+def _dash_hidden_sections():
+    settings = {}
+    if current_user.traffic_viewer_settings:
+        try:
+            settings = json.loads(current_user.traffic_viewer_settings)
+        except Exception:
+            pass
+    return set(settings.get('dashboard_hidden_sections', []))
+
+
+# -- pending registration requests ------------------------------------------
+# Requests are grouped per MAC in Python, so the whole (small) pending set is
+# loaded, searched, sorted and only then sliced into a page.
+PENDING_SORTS = {
+    'submitted_at': lambda x: x['submitted_times'][0],
+    'name':         lambda x: f"{x['first_name'] or ''} {x['last_name'] or ''}".lower(),
+    'email':        lambda x: (x['email'] or '').lower(),
+    'phone':        lambda x: (x['phone_number'] or '').lower(),
+    'device_type':  lambda x: (x['device_type'] or '').lower(),
+    'mac_address':  lambda x: (x['mac_address'] or '').lower(),
+}
+
+
+def _pending_context():
+    page = _dash_int_arg('pending_page', 1)
+    per_page = _dash_int_arg('pending_per_page', 25, maximum=DASH_MAX_PER_PAGE)
+    search = request.args.get('pending_search', '', type=str).strip().lower()
+    sort = _dash_sort_arg('pending_sort', PENDING_SORTS, 'submitted_at')
+    order = _dash_order_arg('pending_order', 'desc')
+
     all_pending = (RegistrationRequest.query
                    .filter_by(status='pending')
-                   .order_by(RegistrationRequest.submitted_at.desc())
+                   .order_by(RegistrationRequest.submitted_at.desc(),
+                             RegistrationRequest.id.desc())
                    .all())
-
     grouped = {}
     for req in all_pending:
         mac = req.mac_address
@@ -179,66 +267,69 @@ def index():
             if req.ip_address and req.ip_address not in grouped[mac]['ip_addresses']:
                 grouped[mac]['ip_addresses'].append(req.ip_address)
 
-    all_pending_list = list(grouped.values())
-
-    if pending_search:
-        all_pending_list = [
-            r for r in all_pending_list
-            if (pending_search in r['email'].lower()
-                or pending_search in r['first_name'].lower()
-                or pending_search in r['last_name'].lower()
-                or pending_search in (r['phone_number'] or '').lower()
-                or pending_search in r['mac_address'].lower()
-                or pending_search in (r['device_type'] or '').lower())
+    rows = list(grouped.values())
+    all_total = len(rows)
+    if search:
+        rows = [
+            r for r in rows
+            if any(search in (v or '').lower() for v in (
+                r['email'], r['first_name'], r['last_name'], r['phone_number'],
+                r['mac_address'], r['device_type']))
         ]
+    # sort() is stable and `rows` is already newest-first, so ties stay deterministic.
+    rows.sort(key=PENDING_SORTS[sort], reverse=(order == 'desc'))
 
-    reverse_order = (pending_order == 'desc')
-    sort_key_map = {
-        'submitted_at': lambda x: x['submitted_times'][0],
-        'name':         lambda x: f"{x['first_name']} {x['last_name']}".lower(),
-        'email':        lambda x: x['email'].lower(),
-        'phone':        lambda x: (x['phone_number'] or '').lower(),
-        'device_type':  lambda x: (x['device_type'] or '').lower(),
-        'mac_address':  lambda x: x['mac_address'].lower(),
-    }
-    all_pending_list.sort(key=sort_key_map.get(pending_sort, sort_key_map['submitted_at']),
-                          reverse=reverse_order)
-
-    pending_total = len(all_pending_list)
-    pending_start = (pending_page - 1) * pending_per_page
-    pending_requests = all_pending_list[pending_start:pending_start + pending_per_page]
-    pending_pages = max(1, (pending_total + pending_per_page - 1) // pending_per_page)
-
-    # ── Users ─────────────────────────────────────────────────────────────────
-    users_query = User.query
-    if users_search:
-        users_query = users_query.outerjoin(Device).filter(
-            db.or_(
-                User.email.ilike(f'%{users_search}%'),
-                User.first_name.ilike(f'%{users_search}%'),
-                User.last_name.ilike(f'%{users_search}%'),
-                User.phone_number.ilike(f'%{users_search}%'),
-                Device.mac_address.ilike(f'%{users_search}%'),
-            )
-        )
-
-    valid_user_sorts = ['email', 'first_name', 'last_name', 'begin_date',
-                        'expiry_date', 'created_at', 'phone_number']
-    if users_sort not in valid_user_sorts:
-        users_sort = 'email'
-
-    sort_col = getattr(User, users_sort)
-    users_query = users_query.order_by(
-        sort_col.desc() if users_order == 'desc' else sort_col.asc()
+    total = len(rows)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    start = (page - 1) * per_page
+    return dict(
+        pending_requests=rows[start:start + per_page],
+        pending_page=page, pending_per_page=per_page,
+        pending_pages=pages, pending_total=total, pending_all_total=all_total,
+        pending_search=search, pending_sort=sort, pending_order=order,
     )
-    if users_search:
-        users_query = users_query.distinct()
 
-    users_total = users_query.count()
-    users = users_query.offset((users_page - 1) * users_per_page).limit(users_per_page).all()
-    users_pages = max(1, (users_total + users_per_page - 1) // users_per_page)
 
-    vlan_map = get_vlan_map()
+# -- users -------------------------------------------------------------------
+USER_SORTS = {
+    'email':        (lambda: _ci(User.email), ()),
+    'first_name':   (lambda: _ci(User.first_name), (lambda: _ci(User.last_name),)),
+    'last_name':    (lambda: _ci(User.last_name), (lambda: _ci(User.first_name),)),
+    'phone_number': (lambda: User.phone_number, ()),
+    'begin_date':   (lambda: User.begin_date, (lambda: User.expiry_date,)),
+    'expiry_date':  (lambda: User.expiry_date, ()),
+    'created_at':   (lambda: User.created_at, ()),
+}
+
+
+def _users_context(vlan_map):
+    page = _dash_int_arg('users_page', 1)
+    per_page = _dash_int_arg('users_per_page', 25, maximum=DASH_MAX_PER_PAGE)
+    search = request.args.get('users_search', '', type=str).strip().lower()
+    sort = _dash_sort_arg('users_sort', USER_SORTS, 'email')
+    order = _dash_order_arg('users_order', 'asc')
+
+    query = User.query
+    if search:
+        like = f'%{search}%'
+        owns_matching_mac = (
+            db.session.query(DeviceOwnership.id)
+            .filter(DeviceOwnership.user_id == User.id,
+                    DeviceOwnership.end_datetime.is_(None),
+                    DeviceOwnership.mac_address.ilike(like))
+            .exists()
+        )
+        query = query.filter(db.or_(
+            User.email.ilike(like), User.first_name.ilike(like),
+            User.last_name.ilike(like), User.phone_number.ilike(like),
+            owns_matching_mac,
+        ))
+
+    key, ties = USER_SORTS[sort]
+    query = _dash_order_by(query, key(), order, *[t() for t in ties], User.id)
+    users, page, pages, total = _dash_paginate(query, page, per_page)
+
     domain_policy_map = load_domain_policy_map()
     for user in users:
         domain_policy = domain_policy_map.get(email_domain(user.email))
@@ -246,80 +337,160 @@ def index():
             user, vlan_map, domain_policy, include_denied=True)
         user.adoptable_vlans_display_items = adoptable_vlans_display_items(
             user, vlan_map, domain_policy, include_denied=True)
+    return dict(
+        users=users, users_page=page, users_per_page=per_page,
+        users_pages=pages, users_total=total,
+        users_search=search, users_sort=sort, users_order=order,
+    )
 
-    # ── Registered devices (Table 9 active rows) ──────────────────────────────
-    devices_query = (
+
+# -- registered devices ------------------------------------------------------
+# Mirrors what each column displays in partials/devices_table.html.
+def _device_owner_name():
+    # admin owners show their username, user owners "first last"
+    return _ci(db.case(
+        (Admin.id.isnot(None), Admin.username),
+        else_=db.func.coalesce(User.first_name, '') + ' ' + db.func.coalesce(User.last_name, ''),
+    ))
+
+
+def _device_owner_email():
+    return _ci(db.case((Admin.id.isnot(None), Admin.email), else_=User.email))
+
+
+DEVICE_SORTS = {
+    'mac_address':         lambda: _ci(DeviceOwnership.mac_address),
+    'ip_address':          lambda: _ip_sort_key(_current_ip_sort_expr()),   # @property → SQL
+    'device_name':         lambda: _ci(Device.device_name),
+    'user_name':           _device_owner_name,
+    'user_email':          _device_owner_email,
+    'registration_status': lambda: _ci(Device.registration_status),
+    'connection_type':     lambda: _ci(Device.connection_type),
+    'ssid':                lambda: _ci(Device.ssid),
+    'switch_iface':        lambda: _ci(Device.switch_iface),
+    'first_seen':          lambda: Device.first_seen,
+    'last_seen':           lambda: Device.last_seen,
+    'current_vlan':        lambda: Device.current_vlan,
+}
+
+
+def _devices_context():
+    page = _dash_int_arg('devices_page', 1)
+    per_page = _dash_int_arg('devices_per_page', 25, maximum=DASH_MAX_PER_PAGE)
+    search = request.args.get('devices_search', '', type=str).strip().lower()
+    sort = _dash_sort_arg('devices_sort', DEVICE_SORTS, 'first_seen')
+    order = _dash_order_arg('devices_order', 'desc')
+
+    query = (
         db.session.query(DeviceOwnership, Device, User, Admin)
         .join(Device, DeviceOwnership.mac_address == Device.mac_address, isouter=True)
         .outerjoin(User, DeviceOwnership.user_id == User.id)
         .outerjoin(Admin, DeviceOwnership.admin_id == Admin.id)
         .filter(DeviceOwnership.end_datetime.is_(None))
     )
+    if search:
+        like = f'%{search}%'
+        query = query.filter(db.or_(
+            DeviceOwnership.mac_address.ilike(like),
+            Device.device_name.ilike(like),
+            Device.connection_type.ilike(like),
+            Device.registration_status.ilike(like),
+            User.email.ilike(like), User.first_name.ilike(like), User.last_name.ilike(like),
+            Admin.username.ilike(like), Admin.email.ilike(like),
+        ))
 
-    if devices_search:
-        devices_query = devices_query.filter(
-            db.or_(
-                DeviceOwnership.mac_address.ilike(f'%{devices_search}%'),
-                Device.device_name.ilike(f'%{devices_search}%'),
-                Device.connection_type.ilike(f'%{devices_search}%'),
-                Device.registration_status.ilike(f'%{devices_search}%'),
-                User.email.ilike(f'%{devices_search}%'),
-                User.first_name.ilike(f'%{devices_search}%'),
-                User.last_name.ilike(f'%{devices_search}%'),
-                Admin.username.ilike(f'%{devices_search}%'),
-                Admin.email.ilike(f'%{devices_search}%'),
-            )
-        )
+    query = _dash_order_by(query, DEVICE_SORTS[sort](), order, DeviceOwnership.id)
+    devices, page, pages, total = _dash_paginate(query, page, per_page)
+    return dict(
+        devices=devices, devices_page=page, devices_per_page=per_page,
+        devices_pages=pages, devices_total=total,
+        devices_search=search, devices_sort=sort, devices_order=order,
+    )
 
-    if devices_sort == 'user_name':
-        devices_query = devices_query.order_by(
-            User.first_name.desc() if devices_order == 'desc' else User.first_name.asc()
-        )
-    elif devices_sort == 'user_email':
-        devices_query = devices_query.order_by(
-            User.email.desc() if devices_order == 'desc' else User.email.asc()
-        )
-    else:
-        if devices_sort == 'ip_address':
-            # Device.ip_address is a Python @property, not a column; sort by
-            # the same "current lease" IP via a correlated subquery instead.
-            _dcol = _current_ip_sort_expr()
-        elif devices_sort in Device.__table__.columns:
-            _dcol = Device.__table__.columns[devices_sort]
-        else:
-            _dcol = Device.first_seen
-        devices_query = devices_query.order_by(
-            _dcol.desc() if devices_order == 'desc' else _dcol.asc()
-        )
 
-    devices_total = devices_query.count()
-    devices = devices_query.offset(
-        (devices_page - 1) * devices_per_page
-    ).limit(devices_per_page).all()
-    devices_pages = max(1, (devices_total + devices_per_page - 1) // devices_per_page)
+# -- unregistered devices ----------------------------------------------------
+# Not paginated: the whole list is returned, ordered in SQL.
+UNREGISTERED_SORTS = {
+    'mac_address': lambda: _ci(Device.mac_address),
+    'ip_address':  lambda: _ip_sort_key(_current_ip_sort_expr()),
+    'first_seen':  lambda: Device.first_seen,
+    'last_seen':   lambda: Device.last_seen,
+}
 
-    # ── Unregistered devices (Table 6 rows with no active Table 9 entry) ──────
+
+def _unregistered_context():
+    sort = _dash_sort_arg('unregistered_sort', UNREGISTERED_SORTS, 'last_seen')
+    order = _dash_order_arg('unregistered_order', 'desc')
     active_ownership_macs = (
         db.session.query(DeviceOwnership.mac_address)
         .filter(DeviceOwnership.end_datetime.is_(None))
         .scalar_subquery()
     )
-    unregistered_query = (
-        db.session.query(Device)
-        .filter(~Device.mac_address.in_(active_ownership_macs))
+    query = db.session.query(Device).filter(~Device.mac_address.in_(active_ownership_macs))
+    query = _dash_order_by(query, UNREGISTERED_SORTS[sort](), order, Device.id)
+    devices = query.all()
+    return dict(
+        unregistered_devices=devices, unregistered_total=len(devices),
+        unregistered_sort=sort, unregistered_order=order,
+        wired_unregistered_vlan=get_wired_unregistered_vlan_id(),
     )
-    valid_unreg_sorts = {'mac_address', 'ip_address', 'first_seen', 'last_seen'}
-    if unregistered_sort not in valid_unreg_sorts:
-        unregistered_sort = 'last_seen'
-    if unregistered_sort == 'ip_address':
-        sort_col = _current_ip_sort_expr()
-    else:
-        sort_col = getattr(Device, unregistered_sort, Device.last_seen)
-    unregistered_query = unregistered_query.order_by(
-        sort_col.desc() if unregistered_order == 'desc' else sort_col.asc()
+
+
+# ---------------------------------------------------------------------------
+# Main dashboard
+# ---------------------------------------------------------------------------
+
+@dashboard_bp.route('', strict_slashes=False)
+@login_required
+def index():
+    """Admin dashboard with pending requests, users, registered devices, unregistered devices."""
+    from core.switch import get_switch_hosts
+    if not (current_user.can_manage_users or current_user.can_manage_vlans
+            or current_user.can_view_traffic or current_user.can_manage_admins):
+        return redirect(url_for('admin.manage_admins.no_permissions'))
+
+    if not current_user.can_manage_users:
+        if current_user.can_manage_vlans:
+            return redirect(url_for('admin.vlans.vlan_config'))
+        if current_user.can_view_traffic:
+            return redirect(url_for('admin.traffic.traffic'))
+        if current_user.can_manage_admins:
+            return redirect(url_for('admin.manage_admins.manage_admins'))
+
+    # ── AJAX table fragments ──────────────────────────────────────────────────
+    # A sort header / pager / search / per-page change fetches only its own table:
+    #   GET /admin?<all tables' params>&ajax_table=<table>   + X-Requested-With header
+    # It runs through this same route, so @login_required and the permission
+    # checks above apply. Only the requested table's query is executed.
+    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    fragment = request.args.get('ajax_table', '') if is_ajax else ''
+    if fragment not in DASH_FRAGMENT_TEMPLATES:
+        fragment = ''
+
+    def wanted(table):
+        return not fragment or fragment == table
+
+    vlan_map = get_vlan_map() if wanted('users') else None
+    dashboard_hidden_sections = _dash_hidden_sections()
+    template_vars = dict(
+        dash_url=_dash_url,
+        dash_hidden=_dash_hidden,
+        dashboard_hidden_sections=dashboard_hidden_sections,
     )
-    unregistered_devices = unregistered_query.all()
-    unregistered_total = len(unregistered_devices)
+    if wanted('pending'):
+        template_vars.update(_pending_context())
+    if wanted('users'):
+        template_vars.update(_users_context(vlan_map))
+    if wanted('devices'):
+        template_vars.update(_devices_context())
+    if wanted('unregistered'):
+        template_vars.update(_unregistered_context())
+
+    if fragment:
+        response = make_response(render_template(DASH_FRAGMENT_TEMPLATES[fragment], **template_vars))
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     fixed_ip_reservations = (
         Device.query
         .filter(Device.fixed_ip.isnot(None), Device.fixed_ip != '')
@@ -341,8 +512,6 @@ def index():
         else:
             _d.owner_label = '—'
             _d.owner_value = ''
-
-    
 
     # ── Lease stats ───────────────────────────────────────────────────────────
     prefix_by_id = get_vlan_prefix_by_id()
@@ -375,14 +544,7 @@ def index():
         policy.allowed_vlans_set  = parse_allowed_vlans(policy.allowed_vlans)
         policy.adoptable_vlans_set = parse_allowed_vlans(policy.adoptable_vlans)
 
-    # ── Dashboard section visibility prefs ────────────────────────────────────
-    _dash_settings = {}
-    if current_user.traffic_viewer_settings:
-        try:
-            _dash_settings = json.loads(current_user.traffic_viewer_settings)
-        except Exception:
-            pass
-    dashboard_hidden_sections = set(_dash_settings.get('dashboard_hidden_sections', []))
+    # ── Dashboard section visibility prefs (dashboard_hidden_sections, above) ──
     _base = [
         {
             'vlan_id': entry.vlan_id,
@@ -415,54 +577,28 @@ def index():
     except Exception:
         logger.warning("Could not load ISP router VLANs for assign dropdown", exc_info=True)
 
-    # ── AJAX partial rendering ────────────────────────────────────────────────
-    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
-    template_vars = dict(
-        devices=devices,
-        devices_page=devices_page, devices_per_page=devices_per_page,
-        devices_pages=devices_pages, devices_total=devices_total,
-        devices_search=devices_search, devices_sort=devices_sort, devices_order=devices_order,
+    template_vars.update(
         fixed_ip_reservations=fixed_ip_reservations,
-        users=users,
-        users_page=users_page, users_per_page=users_per_page,
-        users_pages=users_pages, users_total=users_total,
-        users_search=users_search, users_sort=users_sort, users_order=users_order,
         admins=Admin.query.order_by(Admin.username.asc()).all(),
-        pending_requests=pending_requests,
-        pending_page=pending_page, pending_per_page=pending_per_page,
-        pending_pages=pending_pages, pending_total=pending_total,
-        pending_search=pending_search, pending_sort=pending_sort, pending_order=pending_order,
-        unregistered_devices=unregistered_devices,
-        unregistered_total=unregistered_total,
-        unregistered_sort=unregistered_sort,
-        unregistered_order=unregistered_order,
         switch_hosts=get_switch_hosts(),
         vlan_map=vlan_map,
-        wired_unregistered_vlan=get_wired_unregistered_vlan_id(),
         wired_vlan_choices=[
             {
                 'vlan_id': 1,
                 'label': 'Upstream Management (VLAN 1)',
                 'wired_enabled': True,
             },
-        ] + [c for c in _base if c['vlan_id'] != 1]+ _isp_vlan_choices,
+        ] + [c for c in _base if c['vlan_id'] != 1] + _isp_vlan_choices,
         lease_stats=lease_stats,
         domain_policies=domain_policies,
         test_env=_is_test_env(),
-        dashboard_hidden_sections=dashboard_hidden_sections,
         kea_managed_vlan_ids=sorted(_kea_managed_vlan_ids()),
     )
 
-    if is_ajax:
-        ajax_table = request.args.get('ajax_table', '')
-        if ajax_table == 'pending':
-            return render_template('partials/pending_table.html', **template_vars)
-        if ajax_table == 'users':
-            return render_template('partials/users_table.html', **template_vars)
-        if ajax_table == 'devices':
-            return render_template('partials/devices_table.html', **template_vars)
-
-    return render_template('admin_dashboard.html', **template_vars)
+    response = make_response(render_template('admin_dashboard.html', **template_vars))
+    # The URL carries the tables' AJAX state; don't let back/forward restore a stale copy.
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # ---------------------------------------------------------------------------

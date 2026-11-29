@@ -1,70 +1,22 @@
-<div id="pending-table-section">
+{% from 'partials/_table_macros.html' import sort_th, pager, table_controls with context %}
+{% if pending_all_total > 0 %}
+<div id="pending-table-section" class="section-pane" style="margin-top:20px;">
 <div class="section-pane-header section-pane-header--pending">
     <h2>&#9203; Pending Registration Requests ({{ pending_total }})</h2>
 </div>
 <div class="section-pane-body">
-<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; gap: 15px; flex-wrap: wrap;">
-    <form onsubmit="return searchTable('pending', this.pending_search.value);" style="display: flex; gap: 10px; align-items: center; flex: 1; min-width: 300px;">
-        <input type="text" name="pending_search" value="{{ pending_search }}" 
-               placeholder="Search pending requests..." 
-               style="flex: 1; padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-        <button type="submit" class="btn btn-small" style="white-space: nowrap;">Search</button>
-        {% if pending_search %}
-        <a href="#" onclick="return searchTable('pending', '');" class="btn btn-small" style="background: #999; white-space: nowrap;">Clear</a>
-        {% endif %}
-    </form>
-    <div style="display: flex; gap: 5px; align-items: center;">
-        <label for="pending_per_page" style="font-size: 14px; white-space: nowrap;">Show:</label>
-        <select name="pending_per_page" id="pending_per_page" onchange="changePerPage('pending', this.value)"
-                style="padding: 6px 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-            <option value="10" {% if pending_per_page == 10 %}selected{% endif %}>10</option>
-            <option value="25" {% if pending_per_page == 25 %}selected{% endif %}>25</option>
-            <option value="50" {% if pending_per_page == 50 %}selected{% endif %}>50</option>
-            <option value="100" {% if pending_per_page == 100 %}selected{% endif %}>100</option>
-        </select>
-    </div>
-</div>
+{{ table_controls('pending', pending_search, pending_per_page, 'Search pending requests...', pending_sort, pending_order) }}
 
 <div class="table-responsive">
 <table>
     <thead>
         <tr>
-            <th class="sortable {% if pending_sort == 'submitted_at' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'submitted_at');">
-                    Submitted
-                    <span class="sort-arrow">{% if pending_sort == 'submitted_at' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if pending_sort == 'name' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'name');">
-                    Name
-                    <span class="sort-arrow">{% if pending_sort == 'name' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if pending_sort == 'email' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'email');">
-                    Email
-                    <span class="sort-arrow">{% if pending_sort == 'email' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if pending_sort == 'phone' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'phone');">
-                    Phone
-                    <span class="sort-arrow">{% if pending_sort == 'phone' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if pending_sort == 'device_type' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'device_type');">
-                    Device Type
-                    <span class="sort-arrow">{% if pending_sort == 'device_type' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
-            <th class="sortable {% if pending_sort == 'mac_address' %}active{% endif %}">
-                <a href="#" onclick="return sortTable('pending', 'mac_address');">
-                    MAC Address
-                    <span class="sort-arrow">{% if pending_sort == 'mac_address' %}{{ '▼' if pending_order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
-                </a>
-            </th>
+            {{ sort_th('pending', 'submitted_at', 'Submitted', pending_sort, pending_order) }}
+            {{ sort_th('pending', 'name', 'Name', pending_sort, pending_order) }}
+            {{ sort_th('pending', 'email', 'Email', pending_sort, pending_order) }}
+            {{ sort_th('pending', 'phone', 'Phone', pending_sort, pending_order) }}
+            {{ sort_th('pending', 'device_type', 'Device Type', pending_sort, pending_order) }}
+            {{ sort_th('pending', 'mac_address', 'MAC Address', pending_sort, pending_order) }}
             <th>IP Address</th>
             <th>Actions</th>
         </tr>
@@ -74,7 +26,7 @@
         <tr>
             <td style="padding: 8px;">
                 {% for timestamp in req.submitted_times %}
-                    <div style="margin: 4px 0;">{{ timestamp.strftime('%Y-%m-%d %H:%M') }}</div>
+                    <div style="margin: 4px 0;">{{ timestamp | localtime }}</div>
                 {% endfor %}
             </td>
             <td>{{ req.first_name }} {{ req.last_name }}</td>
@@ -102,28 +54,14 @@
                 {% endif %}
             </td>
         </tr>
+        {% else %}
+        <tr><td colspan="8" style="text-align:center; color:#666; padding:16px;">No matching pending requests.</td></tr>
         {% endfor %}
     </tbody>
 </table>
 </div>
 
-{% if pending_pages > 1 %}
-<div style="display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
-    {% if pending_page > 1 %}
-    <a href="#" onclick="return changeTablePage('pending', 1);" class="btn btn-small">« First</a>
-    <a href="#" onclick="return changeTablePage('pending', {{ pending_page - 1 }});" class="btn btn-small">‹ Prev</a>
-    {% endif %}
-    
-    <span style="padding: 8px 15px; background: #f5f5f5; border-radius: 4px; font-size: 14px;">
-        Page {{ pending_page }} of {{ pending_pages }}
-    </span>
-    
-    {% if pending_page < pending_pages %}
-    <a href="#" onclick="return changeTablePage('pending', {{ pending_page + 1 }});" class="btn btn-small">Next ›</a>
-    <a href="#" onclick="return changeTablePage('pending', {{ pending_pages }});" class="btn btn-small">Last »</a>
-    {% endif %}
+{{ pager('pending', pending_page, pending_pages) }}
+</div>
 </div>
 {% endif %}
-
-{% include 'partials/lease_stats.html' %}
-</div></div>

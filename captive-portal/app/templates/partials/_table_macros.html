@@ -1,0 +1,65 @@
+{#- Shared helpers for the dashboard's sortable / paginated tables.
+    Import with context:  {% from 'partials/_table_macros.html' import sort_th, pager, table_controls with context %}
+    Every control is a real link or GET form (so it works without JavaScript) carrying
+    data-dash-table="<table>"; the script in admin_dashboard.html upgrades them to AJAX.
+    dash_url() / dash_hidden() come from blueprints/admin/dashboard.py and keep every
+    other table's sort/order/page/search params in the URL. -#}
+
+{% macro sort_th(table, key, label, sort, order, title=None) -%}
+{%- set active = (sort == key) -%}
+{%- set next_order = 'desc' if (active and order == 'asc') else 'asc' %}
+            <th class="sortable {% if active %}active{% endif %}"{% if active %} aria-sort="{{ 'descending' if order == 'desc' else 'ascending' }}"{% endif %}>
+                <a href="{{ dash_url(**{table ~ '_sort': key, table ~ '_order': next_order, table ~ '_page': 1}) }}" data-dash-table="{{ table }}"{% if title %} title="{{ title }}"{% endif %}>
+                    {{ label }}
+                    <span class="sort-arrow">{% if active %}{{ '▼' if order == 'desc' else '▲' }}{% else %}⇅{% endif %}</span>
+                </a>
+            </th>
+{%- endmacro %}
+
+{% macro pager(table, page, pages) -%}
+{% if pages > 1 %}
+<div style="display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
+    {% if page > 1 %}
+    <a href="{{ dash_url(**{table ~ '_page': 1}) }}" data-dash-table="{{ table }}" class="btn btn-small">« First</a>
+    <a href="{{ dash_url(**{table ~ '_page': page - 1}) }}" data-dash-table="{{ table }}" class="btn btn-small">‹ Prev</a>
+    {% endif %}
+
+    <span style="padding: 8px 15px; background: #f5f5f5; border-radius: 4px; font-size: 14px;">
+        Page {{ page }} of {{ pages }}
+    </span>
+
+    {% if page < pages %}
+    <a href="{{ dash_url(**{table ~ '_page': page + 1}) }}" data-dash-table="{{ table }}" class="btn btn-small">Next ›</a>
+    <a href="{{ dash_url(**{table ~ '_page': pages}) }}" data-dash-table="{{ table }}" class="btn btn-small">Last »</a>
+    {% endif %}
+</div>
+{% endif %}
+{%- endmacro %}
+
+{% macro table_controls(table, search, per_page, placeholder, sort, order) -%}
+<form method="get" action="{{ url_for('admin.dashboard.index') }}" data-dash-table="{{ table }}"
+      style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; gap: 15px; flex-wrap: wrap;">
+    {{ dash_hidden(table) }}
+    <input type="hidden" name="{{ table }}_sort" value="{{ sort }}">
+    <input type="hidden" name="{{ table }}_order" value="{{ order }}">
+    <div style="display: flex; gap: 10px; align-items: center; flex: 1; min-width: 300px;">
+        <input type="text" name="{{ table }}_search" value="{{ search }}"
+               placeholder="{{ placeholder }}"
+               style="flex: 1; padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
+        <button type="submit" class="btn btn-small" style="white-space: nowrap;">Search</button>
+        {% if search %}
+        <a href="{{ dash_url(**{table ~ '_search': '', table ~ '_page': 1}) }}" data-dash-table="{{ table }}" class="btn btn-small" style="background: #999; white-space: nowrap;">Clear</a>
+        {% endif %}
+    </div>
+    <div style="display: flex; gap: 5px; align-items: center;">
+        <label for="{{ table }}_per_page" style="font-size: 14px; white-space: nowrap;">Show:</label>
+        <select name="{{ table }}_per_page" id="{{ table }}_per_page" onchange="this.form.requestSubmit ? this.form.requestSubmit() : this.form.submit()"
+                style="padding: 6px 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
+            {% for n in (10, 25, 50, 100) %}
+            <option value="{{ n }}" {% if per_page == n %}selected{% endif %}>{{ n }}</option>
+            {% endfor %}
+        </select>
+        <noscript><button type="submit" class="btn btn-small">Go</button></noscript>
+    </div>
+</form>
+{%- endmacro %}

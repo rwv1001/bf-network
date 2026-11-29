@@ -1,0 +1,46 @@
+{% from 'partials/_table_macros.html' import sort_th, pager, table_controls with context %}
+<div id="unregistered-table-section" class="section-pane" {% if 'unregistered' in dashboard_hidden_sections %}style="display:none"{% endif %}>
+<div class="section-pane-header section-pane-header--warning">
+    <h2>&#128721; Unregistered Devices ({{ unregistered_total }})</h2>
+</div>
+<div class="section-pane-body">
+{% if unregistered_total > 0 %}
+<div class="table-responsive">
+<table>
+    <thead>
+        <tr>
+            {{ sort_th('unregistered', 'mac_address', 'MAC Address', unregistered_sort, unregistered_order) }}
+            {{ sort_th('unregistered', 'ip_address', 'IP Address', unregistered_sort, unregistered_order) }}
+            {{ sort_th('unregistered', 'first_seen', 'First Seen', unregistered_sort, unregistered_order) }}
+            {{ sort_th('unregistered', 'last_seen', 'Last Seen', unregistered_sort, unregistered_order) }}
+            {% if current_user.can_manage_users %}
+            <th>Assign to User</th>
+            {% endif %}
+        </tr>
+    </thead>
+    <tbody>
+        {% for device in unregistered_devices %}
+        <tr>
+            <td style="font-family: monospace;">{{ device.mac_address }}</td>
+            <td>{{ device.ip_address or '-' }}</td>
+            <td>{{ device.first_seen | localtime }}</td>
+            <td>{{ device.last_seen | localtime }}</td>
+            {% if current_user.can_manage_users %}
+            <td>
+                {% set _conn_type = 'wired' if (device.is_wired or device.current_vlan == wired_unregistered_vlan) else (device.connection_type or '') %}
+                <button onclick="showAssignForm('{{ device.mac_address }}', '{{ device.ip_address or '' }}', '{{ _conn_type }}')" 
+                        class="btn btn-small" style="background: #2c7a7b; font-size: 12px; padding: 4px 8px;">
+                    Assign
+                </button>
+            </td>
+            {% endif %}
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+</div>
+{% else %}
+<div style="margin: 10px 0 20px; color: #666;">No unregistered devices currently detected.</div>
+{% endif %}
+</div>
+</div>
