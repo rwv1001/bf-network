@@ -1116,6 +1116,20 @@ build_managed_vlan_stanza() {
     printf '%s\n' "dhcp snooping binding record" "arp detection enable" "#"
 }
 
+# ISP uplink VLANs must be transparent to hosts on the ISP LAN: a host can
+# DHCP from the ISP router or use a manually configured IP. ARP detection is
+# per VLAN and drops ARP from any host without a DHCP snooping binding, so it
+# is never enabled here ('undo' also cleans up an older config). DHCP
+# snooping stays on (binding record) because hybrid wired ports can MAC-VLAN
+# a device into an ISP VLAN and their IP source guard needs the bindings.
+build_isp_vlan_stanza() {
+    local vlan="$1" name="$2" desc="${3:-}"
+    printf 'vlan %s\n' "$vlan"
+    [ -n "$name" ] && printf 'name %s\n' "$name"
+    [ -n "$desc" ] && printf 'description %s\n' "$desc"
+    printf '%s\n' "dhcp snooping binding record" "undo arp detection enable" "#"
+}
+
 build_interswitch_interface() {
     local iface="$1" permit="$2"
     cat <<EOF
@@ -1209,7 +1223,7 @@ description UNUSED-NATIVE-UNTAGGED
     for vlan in $ADD_SW_ISP_VLANS; do
         local isp_idx=$((vlan - ${SAVED_ANSWERS[isp_vlan_base]:-${ISP_VLAN_BASE:-2}}))
         local isp_name="${SAVED_ANSWERS[isp_${isp_idx}_name]:-ISP}"
-        VLAN_CONFIG+=$(build_managed_vlan_stanza "$vlan" "$isp_name" "UPLINK-TO-${isp_name}")
+        VLAN_CONFIG+=$(build_isp_vlan_stanza "$vlan" "$isp_name" "UPLINK-TO-${isp_name}")
         VLAN_CONFIG+=$'\n'
     done
 
@@ -5712,13 +5726,9 @@ for ((v=1; v<=NUM_ISPS; v++)); do
         ISP_NETWORK_PORTION[$isp_idx]="$isp_network_portion"
     fi
 
+    # No ARP detection on ISP VLANs (see build_isp_vlan_stanza).
     ISP_VLAN_CONFIG+="
-vlan $isp_vid
-name $isp_name
-description UPLINK-TO-$isp_name
-dhcp snooping binding record
-arp detection enable
-#
+$(build_isp_vlan_stanza "$isp_vid" "$isp_name" "UPLINK-TO-$isp_name")
 "
 done
 

@@ -172,11 +172,17 @@ def _build_isp_router_switch_config(router: ISPRouter, switch_host: str) -> str:
         VlanMapping.query.filter_by(isp_router_id=router.id).all()
     ]
 
+    # ISP VLANs must be transparent to hosts on the ISP LAN (static IPs
+    # included), so ARP detection is never enabled on them. 'undo' also
+    # cleans up switches configured before this change. DHCP snooping stays
+    # enabled: hybrid wired ports can MAC-VLAN a device into an ISP VLAN and
+    # their IP source guard needs the bindings. ISP access ports and trunks
+    # are DHCP-snooping trusted, so this does not filter them.
     lines = [
         'system-view',
         f'vlan {router.vlan_id}',
         f' description UPLINK-TO-{name_upper}',
-        'arp detection enable',
+        ' undo arp detection enable',
         'quit',
         f'dhcp snooping enable vlan {router.vlan_id}',
         f'vlan {router.vlan_id}',

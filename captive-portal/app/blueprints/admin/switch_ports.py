@@ -175,10 +175,12 @@ def role_purpose(role: str) -> str:
     vlan_id = parse_wired_vlan_role(role)
     if vlan_id is not None:
         return (
-            f'Wired access port on ISP VLAN {vlan_id}, with no MAC authentication '
-            f'or IP source guard. For a host that is still on that ISP LAN. '
-            f'This is what the old Migration Wired button did, for VLAN {vlan_id} '
-            f'instead of only VLAN 2.'
+            f'Wired access port on ISP VLAN {vlan_id}. The switch is transparent '
+            f'here, like a dumb switch on that ISP LAN: no MAC authentication, '
+            f'MAC-VLAN, IP source guard or port security, and the port is trusted '
+            f'for DHCP snooping and ARP detection, so a host can use DHCP from the '
+            f'ISP router or a manually configured IP. This is what the old '
+            f'Migration Wired button did, for VLAN {vlan_id} instead of only VLAN 2.'
         )
     return ROLE_PURPOSES.get(role, role)
 
@@ -613,16 +615,40 @@ def _build_port_config(port_name: str, role: str, description: str = '', switch_
         ])
 
     elif parse_wired_vlan_role(role) is not None:
-        # Access port on one ISP VLAN, no MAC-auth. Same as the old
-        # migration_wired role, which was hardcoded to VLAN 2.
+        # Access port on one ISP VLAN. Same as the old migration_wired role,
+        # which was hardcoded to VLAN 2.
+        #
+        # The switch must be transparent here: behave like a dumb switch on
+        # the ISP LAN, so a host can use DHCP from the ISP router or a
+        # manually configured IP. The common undo block above has already
+        # removed MAC-auth, MAC-VLAN, IP source guard, port-security,
+        # web-auth and the DHCP snooping per-port checks. On top of that:
+        #   - arp detection trust: ARP detection is per VLAN. If it is still
+        #     enabled on this ISP VLAN (older installs), ARP from a host with
+        #     a static IP has no DHCP snooping binding and is dropped.
+        #   - dhcp snooping trust: DHCP snooping is still enabled on the ISP
+        #     VLANs (hybrid wired ports need the bindings for IP source
+        #     guard), so trust this port; a DHCP server/router plugged in
+        #     here then works as it would on a dumb switch.
+        #   - undo stp edged-port: with stp bpdu-protection, an edge port that
+        #     receives a BPDU is shut down. A port that was an AP uplink keeps
+        #     edged-port unless it is removed here.
+        #   - undo packet-filter <AP ingress ACL> inbound: a port that was an
+        #     AP uplink may still carry the AP ingress ACL until the
+        #     reconciler next runs. Harmless error when it is not applied.
         access_vlan = parse_wired_vlan_role(role)
+        ap_ingress_acl = os.getenv('AP_INGRESS_ACL_NUMBER', '3988').strip() or '3988'
         body.extend([
             f'interface {expanded}',
             'port link-type access',
             f'port access vlan {access_vlan}',
             'undo mac-authentication',
             'undo ip verify source',
-            'undo mac-vlan',
+            'undo mac-vlan enable',
+            'undo stp edged-port',
+            f'undo packet-filter {ap_ingress_acl} inbound',
+            'dhcp snooping trust',
+            'arp detection trust',
         ])
 
     elif role == 'pi':
