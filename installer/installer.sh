@@ -39,8 +39,9 @@ fi
 
 EXPECT_SCRIPT="$SCRIPT_DIR/test-switch-temp.exp"
 
-# Shared pieces: bf-central install/restore, and the disaster-recovery modes.
-for _lib in central recovery; do
+# Shared pieces: bf-central install/restore, the disaster-recovery modes, and
+# --new-site (a new site started from an existing site's answers).
+for _lib in central recovery newsite; do
     if [ ! -f "$SCRIPT_DIR/lib/$_lib.sh" ]; then
         echo "ERROR: $SCRIPT_DIR/lib/$_lib.sh is missing." >&2
         echo "Make sure you have the full installer/ directory (installer.sh + lib/)." >&2
@@ -55,6 +56,11 @@ BF_REPO_URL="https://github.com/rwv1001/bf-network.git"
 BF_REPO_BRANCH="main"
 KEA_LFC_FIX_REV="2026-08-21-v4"
 PI_TRUNK_NATIVE_VLAN="${PI_TRUNK_NATIVE_VLAN:-1028}"
+# Port registry on the tunnel VPS: one <main domain>.ports file per site
+# listing the reverse-tunnel ports it owns (https=, ssh=, unifi=). Ports in
+# another site's file are never offered, even while that site's tunnel is down
+# and nothing is listening on them.
+VPS_PORT_REGISTRY_DIR="/etc/bf-network/vps-ports.d"
 # First ISP (the LAN you SSH over during install, often 192.168.1.0/24) uses
 # VLAN 2. Further ISPs are 3, 4, … Override with ISP_VLAN_BASE if needed.
 ISP_VLAN_BASE="${ISP_VLAN_BASE:-2}"
@@ -239,6 +245,15 @@ parse_args() {
                 CLONE_WIPE=1
                 shift
                 ;;
+            --new-site)
+                [ "$#" -ge 2 ] || die "--new-site requires the new site's short code (e.g. oxf)."
+                RECOVERY_MODE="new-site"; NEWSITE_CODE="$2"
+                shift 2
+                ;;
+            --dry-run)
+                NEWSITE_DRY_RUN=1
+                shift
+                ;;
             -h|--help)
                 cat <<'EOF'
 Usage: sudo ./installer.sh [options]
@@ -271,6 +286,22 @@ will and will not do and asks for a typed confirmation before changing anything)
                           reset the replacement first).
   --recovery-key FILE     Where bf-recovery-private.asc is, if not in
                           ~/bf-recovery-key/.
+
+NEW SITE FROM AN EXISTING SITE  (docs/RECOVERY.md section 10)
+
+  --new-site CODE         Prepare a NEW site (e.g. oxf) from an existing site's
+                          saved answers: rewrites the domain, UniFi name,
+                          switch names (Lon-01 -> Oxf-01), bf-central site id
+                          and e-mail names; allocates NEW VPS tunnel ports
+                          checked as free on the VPS and against every known
+                          site (never 22022/9443/9446); drops server, location,
+                          key and secret answers. Writes only a new installer
+                          state (state-CODE.gpg); then run --config CODE.
+                          Source: --config NAME (this machine's state for the
+                          existing site) or --from-backup FILE (a site bundle
+                          that contains installer state). Changes nothing on
+                          the existing site.
+  --dry-run               With --new-site: check and show the plan, write nothing.
 
 NORMAL INSTALL OPTIONS
   --add-switch            Configure an extra 5130 over serial, then offer a safe
@@ -2067,9 +2098,16 @@ oracle_vps_scp_to() {
         "$src" "${ORACLE_VPS_USER}@${ORACLE_VPS_HOST}:$dest"
 }
 
+# Registry file name of a site on the VPS (see VPS_PORT_REGISTRY_DIR).
+vps_registry_name() {
+    printf '%s.ports' "$(printf '%s' "${1,,}" | tr -cd 'a-z0-9.-')"
+}
+
 oracle_vps_used_ports() {
-    oracle_vps_ssh_raw bash -s <<'EOF'
+    oracle_vps_ssh_raw bash -s -- "$VPS_PORT_REGISTRY_DIR" "$(vps_registry_name "${MAIN_DOMAIN:-}")" <<'EOF'
 set -uo pipefail
+reg_dir="${1:-}"
+own="${2:-}"
 {
   # Full config (needs root)
   sudo nginx -T 2>/dev/null \
@@ -2086,8 +2124,70 @@ set -uo pipefail
       sub(/^.*:/, "", $4)
       print $4
     }'
+
+  # Ports recorded by OTHER sites in the port registry. They stay taken while
+  # that site's tunnel is down and nothing is listening on them.
+  if [ -n "$reg_dir" ] && [ -d "$reg_dir" ]; then
+    for f in "$reg_dir"/*.ports; do
+      [ -f "$f" ] || continue
+      [ -n "$own" ] && [ "$(basename "$f")" = "$own" ] && continue
+      sed -n 's/^\(https\|unifi\|ssh\)=\([0-9][0-9]*\)[[:space:]]*$/\2/p' "$f"
+    done
+  fi
 } | grep -E '^[0-9]+$' | sort -n -u
 EOF
+}
+
+# Ports recorded in the registry by sites other than this one (MAIN_DOMAIN).
+oracle_vps_other_site_ports() {
+    oracle_vps_ssh_raw bash -s -- "$VPS_PORT_REGISTRY_DIR" "$(vps_registry_name "${MAIN_DOMAIN:-}")" <<'EOF'
+set -uo pipefail
+reg_dir="${1:-}"
+own="${2:-}"
+[ -d "$reg_dir" ] || exit 0
+for f in "$reg_dir"/*.ports; do
+  [ -f "$f" ] || continue
+  [ -n "$own" ] && [ "$(basename "$f")" = "$own" ] && continue
+  sed -n 's/^\(https\|unifi\|ssh\)=\([0-9][0-9]*\)[[:space:]]*$/\2/p' "$f"
+done | sort -n -u
+EOF
+}
+
+# Record (create or update) THIS site's own registry file on the VPS with the
+# tunnel ports it uses. Never touches another site's file. Not fatal.
+oracle_vps_registry_record() {
+    [ -n "${MAIN_DOMAIN:-}" ] && [ -n "${ORACLE_VPS_HOST:-}" ] || return 0
+    local name content b64 https ssh_port="" unifi=""
+    name="$(vps_registry_name "$MAIN_DOMAIN")"
+    https="${ORACLE_VPS_HTTPS_PORT:-${SAVED_ANSWERS[oracle_vps_https_port]:-}}"
+    if is_yes "${INSTALL_SSH_TUNNEL:-${SAVED_ANSWERS[install_ssh_tunnel]:-n}}"; then
+        ssh_port="${ORACLE_VPS_SSH_TUNNEL_PORT:-${SAVED_ANSWERS[oracle_vps_ssh_tunnel_port]:-}}"
+    fi
+    if is_yes "${INSTALL_UNIFI_CONTROLLER:-${SAVED_ANSWERS[install_unifi_controller]:-n}}"; then
+        unifi="${ORACLE_VPS_UNIFI_HTTPS_PORT:-${SAVED_ANSWERS[oracle_vps_unifi_https_port]:-}}"
+    fi
+    content="$(
+        printf '# bf-network VPS tunnel-port registry: one file per site, written by installer.sh.\n'
+        printf '# Other sites never take these ports. Do not reuse them while this site exists.\n'
+        printf 'domain=%s\nsite=%s\n' "$MAIN_DOMAIN" "${CENTRAL_SITE_ID:-${SAVED_ANSWERS[central_site_id]:-}}"
+        [ -z "$https" ] || printf 'https=%s\n' "$https"
+        [ -z "$ssh_port" ] || printf 'ssh=%s\n' "$ssh_port"
+        [ -z "$unifi" ] || printf 'unifi=%s\n' "$unifi"
+        printf 'status=installed\nupdated_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    )"
+    b64="$(printf '%s\n' "$content" | base64 -w0)"
+    if oracle_vps_sudo "set -euo pipefail
+d=$(shell_quote "$VPS_PORT_REGISTRY_DIR")
+mkdir -p \"\$d\"; chmod 755 \"\$d\"
+tmp=\"\$(mktemp \"\$d/.new.XXXXXX\")\"
+printf '%s' $(shell_quote "$b64") | base64 -d > \"\$tmp\"
+chmod 644 \"\$tmp\"
+mv -f \"\$tmp\" \"\$d\"/$(shell_quote "$name")" >/dev/null 2>&1; then
+        echo "Recorded this site's VPS tunnel ports in ${VPS_PORT_REGISTRY_DIR}/${name}."
+    else
+        echo "NOTE: could not record this site's ports in the VPS port registry (not fatal)."
+    fi
+    return 0
 }
 
 # Choose /home/$PI_USER/.ssh/<name> that does not already exist.
@@ -2429,8 +2529,10 @@ pick_free_vps_tunnel_port() {
                 return 0
             fi
             # The admin SSH reverse tunnel *is* supposed to listen on this
-            # port. Treat "already in use" as the existing tunnel, not a clash.
-            if [ "$reuse_busy" = "reuse" ]; then
+            # port. Treat "already in use" as the existing tunnel, not a clash,
+            # unless the VPS port registry says another site owns it.
+            if [ "$reuse_busy" = "reuse" ] && \
+               ! { oracle_vps_other_site_ports || true; } | grep -qx "$candidate"; then
                 REPLY_PORT="$candidate"
                 echo "Keeping saved tunnel port $candidate ($answer_key); it is already listening (existing reverse tunnel)."
                 return 0
@@ -5334,6 +5436,7 @@ if [ -z "$RECOVERY_MODE" ]; then
     echo "  4) Inspect a backup bundle (see what is inside)"
     echo "  5) Create a new recovery key (once per organisation)"
     echo "  6) Retarget the tunnel VPS"
+    echo "  7) Create a NEW site based on an existing site (e.g. London -> Oxford)"
     echo "  q) Quit"
     echo
     read -r -p "Choice [1]: " choice
@@ -5370,17 +5473,37 @@ if [ -z "$RECOVERY_MODE" ]; then
             read -r -p "Hostname or IP of the new VPS: " RETARGET_VPS_HOST
             [ -n "$RETARGET_VPS_HOST" ] || die "VPS host is required."
             ;;
+        7)
+            RECOVERY_MODE="new-site"
+            read -r -p "Short code for the NEW site (e.g. oxf): " NEWSITE_CODE
+            [ -n "$NEWSITE_CODE" ] || die "A site code is required."
+            if [ -z "$CONFIG_NAME" ]; then
+                read -r -p "Source: installer config name of the EXISTING site (as used with --config; Enter for a backup bundle or the default state): " CONFIG_NAME
+            fi
+            if [ -z "$CONFIG_NAME" ]; then
+                read -r -p "Path to a site backup bundle to use as the source (Enter to use the default installer state): " RECOVERY_BUNDLE
+                [ -z "$RECOVERY_BUNDLE" ] || [ -f "$RECOVERY_BUNDLE" ] || die "Backup file not found: $RECOVERY_BUNDLE"
+            fi
+            read -r -p "Dry run only (show the plan, write nothing)? [y/N]: " _dry
+            case "${_dry,,}" in y|yes) NEWSITE_DRY_RUN=1 ;; esac
+            ;;
         q|Q) echo "Bye."; exit 0 ;;
         *) die "Invalid choice." ;;
     esac
 fi
 
-# Recovery modes that need no installer state (see lib/recovery.sh, lib/central.sh).
+if [ "$NEWSITE_DRY_RUN" -eq 1 ] && [ "$RECOVERY_MODE" != "new-site" ]; then
+    die "--dry-run is only supported together with --new-site."
+fi
+
+# Recovery modes that need no installer state (see lib/recovery.sh, lib/central.sh,
+# lib/newsite.sh).
 case "$RECOVERY_MODE" in
     init-key)        recovery_init_key; exit 0 ;;
     inspect)         recovery_inspect; exit 0 ;;
     restore-central) restore_central_from_bundle; exit 0 ;;
     clone-switch)    recovery_clone_switch; exit 0 ;;
+    new-site)        newsite_main; exit 0 ;;
 esac
 
 state_init
@@ -6885,6 +7008,7 @@ if ! step_done "oracle_vps_configured"; then
     configure_oracle_vps
     complete_step "oracle_vps_configured"
 fi
+oracle_vps_registry_record
 
 info "Admin SSH reverse tunnel via Oracle VPS"
 echo "The Pi is not reachable from the internet. If you enable this, the Pi"
@@ -7110,6 +7234,8 @@ if is_yes "${INSTALL_UNIFI_CONTROLLER:-y}"; then
     ORACLE_VPS_UNIFI_HTTPS_PORT="$REPLY_PORT"
 
 fi
+# All of this site's tunnel ports are known now: keep the VPS registry current.
+oracle_vps_registry_record
 
 # If UniFi is newly enabled (or subdomain changed), cert SANs are wrong
 if is_yes "${INSTALL_UNIFI_CONTROLLER:-y}"; then
