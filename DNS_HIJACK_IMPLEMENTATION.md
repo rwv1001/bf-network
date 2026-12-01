@@ -1,215 +1,147 @@
-# DNS Hijacking Captive Portal Implementation
+# DNS hijacking
 
-## Overview
+How a captive device is steered to the portal. This is one half of
+enforcement; the other half is the switch ACL block described in
+[BLOCKED_POOL_IMPLEMENTATION.md](BLOCKED_POOL_IMPLEMENTATION.md). The two are
+always applied and removed together. For the wider picture see
+[SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md).
 
-This system uses **DNS hijacking** to redirect unregistered devices to the captive portal instead of managing multiple DHCP pools. This is simpler, more flexible, and works across all VLANs.
+Examples use `192.168.99.4` for `PORTAL_IP` and `192.168.99.5` for
+`HIJACK_DNS_IP`; the real values are in `.env`.
 
-## Architecture
+## The two resolvers
 
-```
-Unregistered Device
-  ↓
-DHCP: Gets IP from single pool (.6-.254), DNS=192.168.99.4
-  ↓
-Kea Hook: Detects no reservation → runs dns-hijack.sh hijack <ip>
-  ↓
-iptables: Redirects DNS queries from <ip> to 192.168.99.5
-  ↓
-DNSmasq (192.168.99.5): Returns 192.168.99.4 for ALL domains
-  ↓
-Device sees captive portal for every website
-  ↓
-User registers via portal
-  ↓
-Portal calls: dns-hijack.sh unhijack <ip>
-  ↓
-iptables: Removes redirect rule
-  ↓
-Device now uses normal DNS (192.168.99.4) → full internet access
-```
+| Resolver | Container | Listens on | Answers |
+|---|---|---|---|
+| Normal | `pihole` | `PORTAL_IP` and loopback | Real answers, with Pi-hole filtering. Also answers the portal's own hostname with `PORTAL_IP`, so on-site clients reach the portal directly rather than through the VPS |
+| Captive | `dnsmasq-hijack` | `HIJACK_DNS_IP` | See below |
 
-## Components
+`HIJACK_DNS_IP` is a second address on the management-VLAN interface, added by
+`scripts/setup-ip-alias.sh`.
 
-### 1. Two DNSmasq Instances
-- **Normal DNS** (`192.168.99.4`): Resolves domains normally for registered devices
-- **Hijacking DNS** (`192.168.99.5`): Returns `192.168.99.4` for ALL domains, forcing unregistered devices to captive portal
+Clients on user VLANs and the management VLAN are given `PORTAL_IP` as their
+DNS server by DHCP. Clients on the wired-unregistered VLAN are given
+`HIJACK_DNS_IP`.
 
-### 2. IP Alias
-- `192.168.99.5/32` added to `eth0.99` via systemd service
-- Persists across reboots via `/etc/systemd/system/ip-alias-dns-hijack.service`
+## What the captive resolver returns
 
-### 3. Kea DHCP Configuration
-- **Single pool per VLAN**: `192.168.n.6 - 192.168.n.254`
-- **All devices** get DNS server `192.168.99.4`
-- No more split pools or client classes
-- Simple and maintainable
+The configuration is generated at container start by
+[dnsmasq/entrypoint.sh](dnsmasq/entrypoint.sh). `dnsmasq/conf/hijack.conf` is
+only a reference copy and is not loaded.
 
-### 4. Kea Hook (`dhcp_dns_hijack.so`)
-- Runs on `lease4_select` when device gets IP
-- Checks PostgreSQL for reservations
-- **No reservation**: Calls `dns-hijack.sh hijack <ip>`
-- **Has reservation**: Calls `dns-hijack.sh unhijack <ip>`
+| Name asked for | Answer |
+|---|---|
+| Operating-system captive-portal probe hosts | `PORTAL_IP` |
+| The portal's own hostname (from `PORTAL_URL`) | `PORTAL_IP` |
+| Microsoft sign-in hosts, when the pre-auth relay is enabled | `HIJACK_DNS_IP` |
+| Anything else | Forwarded to Pi-hole and answered normally |
 
-### 5. DNS Hijacking Script
+It does **not** answer every name with the portal address, because a client
+(Windows in particular) may cache a false address for an ordinary site.
+Ordinary sites therefore resolve correctly while a device is captive, and are
+unreachable because of the switch ACL. The resolver keeps no cache of its own.
+
+The default probe list is `captive.apple.com`,
+`connectivitycheck.gstatic.com`, `connectivitycheck.android.com`,
+`clients3.google.com`, `www.msftconnecttest.com`, `msftconnecttest.com`,
+`ipv6.msftconnecttest.com`, `msftncsi.com`, `www.msftncsi.com`,
+`detectportal.firefox.com`, `nmcheck.gnome.org`, `network-test.debian.org`,
+`connectivity-check.ubuntu.com` and `connect.rom.miui.com`. Override it with
+`CAPTIVE_DNS_PROBE_HOSTS`.
+
+The portal answers those probe URLs (`/generate_204`, `/hotspot-detect.html`,
+`/ncsi.txt`, `/connecttest.txt`, `/success.txt` and others, in
+`blueprints/portal.py`) with a redirect to the registration page, which is
+what makes the device open its sign-in window.
+
+Kea also hands out DHCP option 114 (RFC 8910) on every VLAN except
+management, pointing at the portal's RFC 8908 API,
+`PORTAL_URL/.well-known/captive-portal` (or `CAPPORT_API_URL` if set). The URL
+must be `https://`; config generation fails otherwise. That endpoint reports
+`captive: false` only for a registered, unblocked device whose hijack and
+switch rules have both been cleared.
+
+## How a device's queries reach the captive resolver
+
+`scripts/dns-hijack.sh` manages iptables rules in `nat/PREROUTING`:
+
+| Command | Effect |
+|---|---|
+| `hijack <ip>` (also `block <ip>`) | DNAT all UDP and TCP port-53 traffic from `<ip>` to `HIJACK_DNS_IP:53`, whichever resolver the device addressed |
+| `unhijack <ip>` (also `unblock <ip>`) | Remove those rules, fail if any remain, and delete the address's port-53 conntrack entries so that existing flows stop being redirected |
+| `hijack-blocked-pools` | Add range rules for every blocked pool and for the whole wired-unregistered subnet. These redirect queries addressed to `PORTAL_IP` |
+| `refresh-blocked-pools` | Remove every rule that redirects to `HIJACK_DNS_IP:53` and re-add the range rules from the current Kea config |
+| `unhijack-blocked-pools` | Remove the range rules |
+
+The script refuses to act on the portal, hijack resolver, management gateway
+and switch addresses.
+
+Who calls it:
+
+- **The Kea hook**, when a lease is committed, renewed or expires — see
+  [SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md#5-what-the-kea-hook-does).
+- **The portal** (`core/network.py: manage_dns_hijack`), when a device is
+  registered, approved, blocked, unblocked, unregistered or abandoned. It also
+  keeps `ip_leases.dns_hijacked` in step with the rule.
+- **The lease sweeper**, every 20 seconds, for expired leases.
+- **Web container start-up** runs `refresh-blocked-pools`, because iptables
+  rules do not survive a reboot.
+
+After changes that could leave stray rules, the portal removes hijack rules
+for addresses that no longer belong to an active device
+(`cleanup_orphan_hijack_rules`).
+
+## The pre-auth relay
+
+Registering on a password-protected VLAN with a Microsoft 365 account needs
+the captive device to reach Microsoft's sign-in pages. When
+`DOMAIN_AUTH_PROVIDERS` is set (or `PREAUTH_HTTPS_RELAY_ENABLED` is forced
+on):
+
+- the captive resolver answers the Microsoft sign-in hostnames with
+  `HIJACK_DNS_IP`;
+- the `preauth-relay` container redirects `HIJACK_DNS_IP:443` to a local TLS
+  relay (`scripts/preauth_sni_proxy.py`), which reads the server name from the
+  TLS handshake, forwards only the allow-listed Microsoft hosts, and closes
+  every other connection.
+
+Traffic to `PORTAL_IP:443` is not intercepted; it goes straight to NPM, so the
+portal sees the device's real address. The allow list can be replaced with
+`PREAUTH_ALLOWED_SNI`.
+
+## Checking it
+
 ```bash
-/home/admin/bf-network/scripts/dns-hijack.sh {hijack|unhijack} <ip_address>
-```
-- **hijack**: Adds iptables DNAT rule to redirect DNS queries to 192.168.99.5
-- **unhijack**: Removes iptables DNAT rule
+# Normal resolver: real answer
+dig @192.168.99.4 example.com +short
 
-### 6. Captive Portal Integration
-- On successful registration, calls `manage_dns_hijack('unhijack', ip_address)`
-- Removes DNS redirect immediately
-- Device can access normal internet without renewal delay
+# Captive resolver: a probe host returns the portal, an ordinary host does not
+dig @192.168.99.5 captive.apple.com +short      # -> 192.168.99.4
+dig @192.168.99.5 example.com +short            # -> real answer
 
-## Files Modified
+# Which addresses are hijacked right now
+sudo iptables -t nat -S PREROUTING | grep -- '--to-destination 192.168.99.5:53'
 
-### Configuration Files
-- `/home/admin/bf-network/kea/config/dhcp4.json` - Simplified to single pools
-- `/home/admin/bf-network/dnsmasq/conf/blac-onboarding.conf` - Listen on 192.168.99.4 only
-- `/home/admin/bf-network/dnsmasq/conf/hijack.conf` - NEW: Hijacking DNS config
-- `/home/admin/bf-network/dnsmasq/docker-compose.yml` - Two DNSmasq instances
+# Hijack / unhijack one address by hand (run inside the web container)
+docker exec captive-portal-web /scripts/dns-hijack.sh hijack 192.168.10.100
+docker exec captive-portal-web /scripts/dns-hijack.sh unhijack 192.168.10.100
 
-### Scripts
-- `/home/admin/bf-network/scripts/setup-ip-alias.sh` - Add 192.168.99.5 IP alias
-- `/home/admin/bf-network/scripts/dns-hijack.sh` - Manage iptables DNS redirect rules
+# Containers and the alias address
+docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'pihole|dnsmasq-hijack|preauth-relay'
+ip addr show | grep 192.168.99.5
 
-### Code
-- `/home/admin/bf-network/kea-hooks/dynamic_subnet/dns_hijack_hook.cc` - NEW: Simplified hook
-- `/home/admin/bf-network/captive-portal/app/app.py` - Added `manage_dns_hijack()` function
-
-## Testing
-
-### Test DNS Resolution
-```bash
-# Normal DNS - should resolve to real IP
-dig @192.168.99.4 google.com +short
-
-# Hijacked DNS - should resolve to 192.168.99.4 (captive portal)
-dig @192.168.99.5 google.com +short
+# What the hook did for a device
+docker logs kea --tail 200 | grep 'DNS Hijack Hook'
 ```
 
-### Test DNS Hijacking
-```bash
-# Hijack a test IP
-sudo /home/admin/bf-network/scripts/dns-hijack.sh hijack 192.168.10.100
-
-# Check iptables rules
-sudo iptables -t nat -L PREROUTING -n -v | grep 192.168.10.100
-
-# Unhijack
-sudo /home/admin/bf-network/scripts/dns-hijack.sh unhijack 192.168.10.100
-```
-
-### Test Full Flow
-1. Connect unregistered device to WiFi
-2. Device gets IP from pool (.6-.254)
-3. Device gets DNS=192.168.99.4
-4. Kea hook detects no reservation → hijacks DNS
-5. Device tries to visit any website → redirected to captive portal
-6. User registers
-7. Portal calls unhijack script
-8. Device has normal internet access
-
-## Advantages Over Pool-Based Approach
-
-### Simpler Configuration
-- One pool per VLAN instead of two
-- No need for overlapping subnets or NAK packets
-- Easier to understand and maintain
-
-### Immediate Effect
-- DNS hijacking takes effect instantly
-- No waiting for DHCP renewal
-- No NAK/DISCOVER/REQUEST cycle needed
-
-### More Flexible
-- Works across all VLANs consistently
-- Easy to add new VLANs (just one pool)
-- Can hijack/unhijack individual devices on demand
-
-### Better UX
-- Faster transitions from unregistered → registered
-- No IP address changes
-- Device keeps same IP through registration
+A manual `unhijack` does not remove the switch ACL block and does not change
+the portal database; use the admin dashboard to change a device's state.
 
 ## Troubleshooting
 
-### Check DNSmasq Status
-```bash
-docker ps | grep dnsmasq
-docker logs dnsmasq-normal
-docker logs dnsmasq-hijack
-```
-
-### Check DNS Resolution
-```bash
-# Should resolve normally
-dig @192.168.99.4 example.com
-
-# Should resolve to 192.168.99.4
-dig @192.168.99.5 example.com
-```
-
-### Check iptables Rules
-```bash
-sudo iptables -t nat -L PREROUTING -n -v
-```
-
-### Check Kea Hook
-```bash
-docker logs kea | grep "DNS Hijack Hook"
-```
-
-### View Active Hijacked IPs
-```bash
-sudo iptables -t nat -L PREROUTING -n -v | grep "192.168.99.5:53"
-```
-
-## Maintenance
-
-### Add New VLAN
-1. Add subnet to `/home/admin/bf-network/kea/config/dhcp4.json`:
-```json
-{
-  "subnet": "192.168.XX.0/24",
-  "id": XX,
-  "pools": [
-    {
-      "pool": "192.168.XX.6 - 192.168.XX.254"
-    }
-  ],
-  "interface": "eth0.XX",
-  "option-data": [
-    {
-      "name": "routers",
-      "data": "192.168.XX.1"
-    }
-  ],
-  "reservations": []
-}
-```
-2. Restart Kea: `docker restart kea`
-
-### Clear All DNS Hijacking Rules
-```bash
-# Remove all DNS hijack rules
-sudo iptables -t nat -F PREROUTING
-```
-
-### Persist iptables Rules (if needed)
-```bash
-# Save current rules
-sudo iptables-save > /etc/iptables/rules.v4
-
-# Restore on boot (Debian/Raspbian)
-sudo apt install iptables-persistent
-```
-
-## Future Enhancements
-
-1. **Web Interface**: View/manage hijacked IPs from admin dashboard
-2. **Rate Limiting**: Prevent DNS query flooding
-3. **Logging**: Track hijack/unhijack events for analytics
-4. **Auto-Cleanup**: Remove stale iptables rules for offline devices
-5. **VLAN Expansion**: Apply to VLANs 70, 90 when interfaces exist
+| Symptom | Check |
+|---|---|
+| No sign-in window on a new device | Is there a hijack rule for its address? Does `dig @HIJACK_DNS_IP` for its probe host return `PORTAL_IP`? Is `dnsmasq-hijack` running and the alias address present? |
+| Registered device still sees the portal | Is a hijack rule still present for its address? Is `ip_leases.dns_hijacked` still true? The registration page waits for both the rule and the switch ACL rule to clear |
+| Captive resolver not answering | `docker logs dnsmasq-hijack`. The container exits at start if `PORTAL_IP` or `HIJACK_DNS_IP` is missing or a probe hostname is malformed |
+| Rules missing after a reboot | They are re-created when the web container starts; per-device rules are re-created by the hook at the next lease or renewal |

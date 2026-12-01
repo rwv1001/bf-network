@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> Formerly `captive-portal/QUICKSTART.md`. It describes a stand-alone portal with its own compose file, SMTP and pre-registered users moved by CoA alone. See [captive-portal/README.md](../../captive-portal/README.md).
+
 # Captive Portal - Quick Setup Guide
 
 ## Quick Start (5 minutes)

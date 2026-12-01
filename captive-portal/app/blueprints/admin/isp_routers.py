@@ -339,6 +339,9 @@ def _build_reset_port_config(port_name: str) -> str:
         'system-view',
         f'interface {expanded}',
         ] + COMMON_PORT_UNDO_COMMANDS + [
+        # The undo block ends in system view. Without this the second quit
+        # logs out, dropping 'save force' and any commands combined after it.
+        f'interface {expanded}',
         'quit',
         'quit',
         'save force',

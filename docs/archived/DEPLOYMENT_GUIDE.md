@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> Sites are now installed with `installer/installer.sh` and run from the single top-level `docker-compose.yml`; e-mail is sent through Microsoft Graph, not SMTP. See [README.md](../../README.md) and [docs/RECOVERY.md](../RECOVERY.md).
+
 # Complete Captive Portal Deployment Guide
 
 ## System Overview

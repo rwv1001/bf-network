@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> It records the first admin dashboard, when all routes lived in `app/app.py`. The admin area is now a set of blueprints under `blueprints/admin/`; see [captive-portal/README.md](../../captive-portal/README.md).
+
 # Admin Dashboard Implementation
 
 ## Overview

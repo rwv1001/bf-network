@@ -2,7 +2,7 @@
 
 ## Overview
 
-This guide explains how to configure the captive portal to send emails using **Microsoft Graph API** instead of SMTP. This is the recommended approach for Microsoft 365/Outlook environments.
+This guide explains how to configure the captive portal to send emails using the **Microsoft Graph API**. Graph is the only mail transport the portal and the watchdog support; there is no SMTP fallback.
 
 ## Advantages Over SMTP
 
@@ -89,7 +89,7 @@ Create a dedicated shared mailbox for the portal:
 
 ### Step 5: Configure Environment Variables
 
-Add these to `/home/admin/bf-network/captive-portal/.env`:
+Add these to `.env` at the repository root (the installer asks for them and writes them for you):
 
 ```bash
 # Microsoft Graph API Configuration
@@ -103,25 +103,16 @@ ADMIN_EMAIL=admin@yourdomain.com
 
 # Portal URL (for links in emails)
 PORTAL_URL=https://portal.yourdomain.com
-
-# Remove old SMTP settings (no longer needed)
-# SMTP_HOST=...
-# SMTP_PORT=...
-# SMTP_USER=...
-# SMTP_PASSWORD=...
 ```
 
-### Step 6: Update Docker Container
+Optional: `EMAIL_ASYNC` (default `1`: messages are queued and sent by a
+background worker) and `EMAIL_MAX_RETRIES` (default `3`).
+
+### Step 6: Apply the settings
 
 ```bash
-cd /home/admin/bf-network/captive-portal
-
-# Rebuild container with new dependencies
-docker compose build web
-
-# Restart services
-docker compose down
-docker compose up -d
+# From the repository root. Recreates the containers that use these settings.
+docker compose up -d web watchdog
 
 # Check logs
 docker logs -f captive-portal-web
@@ -130,8 +121,10 @@ docker logs -f captive-portal-web
 ### Step 7: Test Email Sending
 
 ```bash
-# Test from within the container
-docker exec -it captive-portal-web python3 << 'EOF'
+# Test from within the container. EMAIL_ASYNC=0 sends immediately; with the
+# default the message would only be queued and this short-lived process would
+# exit before the worker sent it.
+docker exec -e EMAIL_ASYNC=0 -i captive-portal-web python3 << 'EOF'
 from email_service import send_email
 
 result = send_email(
@@ -229,7 +222,7 @@ Set a calendar reminder to rotate secrets before expiration:
 # When rotating:
 # 1. Create new secret in Azure Portal
 # 2. Update GRAPH_CLIENT_SECRET in .env
-# 3. Restart container: docker compose restart web
+# 3. Recreate the containers: docker compose up -d web watchdog
 # 4. Test email sending
 # 5. Delete old secret from Azure Portal
 ```
@@ -341,40 +334,6 @@ if not response.ok:
     send_alert(f"Email service failed: {response.text}")
 ```
 
-## Migration from SMTP
-
-If you have existing SMTP configuration:
-
-```bash
-# 1. Backup .env
-cp captive-portal/.env captive-portal/.env.backup
-
-# 2. Add Graph settings (keep SMTP for now)
-cat >> captive-portal/.env << 'EOF'
-
-# Microsoft Graph API (new)
-GRAPH_TENANT_ID=...
-GRAPH_CLIENT_ID=...
-GRAPH_CLIENT_SECRET=...
-GRAPH_FROM_EMAIL=...
-EOF
-
-# 3. Test Graph API
-docker exec -it captive-portal-web python3 -c "from email_service import send_email; send_email('test@example.com', 'Test', '<p>Test</p>')"
-
-# 4. Once working, remove SMTP settings from .env
-# Comment out or delete:
-# SMTP_HOST=...
-# SMTP_PORT=...
-# SMTP_USER=...
-# SMTP_PASSWORD=...
-
-# 5. Rebuild and restart
-cd captive-portal
-docker compose build web
-docker compose restart
-```
-
 ## Cost Considerations
 
 **Microsoft Graph API is included with Microsoft 365** - no additional cost!
@@ -382,11 +341,6 @@ docker compose restart
 - ✅ No per-email charges
 - ✅ No API call charges (within reasonable limits)
 - ✅ Shared mailboxes are free (no license required)
-
-Compare to SMTP:
-- Some providers charge per email
-- Basic auth being deprecated
-- Less reliable delivery
 
 ## Reference Links
 

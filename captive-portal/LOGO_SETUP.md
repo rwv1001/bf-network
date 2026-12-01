@@ -1,27 +1,24 @@
-# Logo Installation Instructions
+# Portal logo
 
-To complete the branding setup, you need to add the logo file:
+The logo shown at the top of every portal and admin page is in the repository:
 
-1. Download or copy the logo file: `laurare-2827310_960_720.png`
-
-2. Place it in: `/home/admin/bf-network/captive-portal/app/static/laurare-2827310_960_720.png`
-
-For example:
-```bash
-# If you have the logo file locally:
-cp /path/to/laurare-2827310_960_720.png /home/admin/bf-network/captive-portal/app/static/
-
-# Or download it:
-cd /home/admin/bf-network/captive-portal/app/static/
-wget https://your-url/laurare-2827310_960_720.png
+```
+captive-portal/app/static/laudare-2827310_960_720.png
 ```
 
-3. Restart the captive portal:
-```bash
-cd /home/admin/bf-network/captive-portal
-docker compose restart web
-```
+It is referenced from `captive-portal/app/templates/base.html`. The favicon is
+`captive-portal/app/static/favicon.ico`.
 
-The portal will now display the Blackfriars logo with the red/gray/black color scheme.
+## Changing it
 
-If you don't have the logo yet, you can temporarily use a placeholder or skip this step and the page will still work (just without the logo image).
+- **Same file name:** overwrite the PNG. `app/` is bind-mounted into the web
+  container, so the new image is served straight away; reload the page without
+  the browser cache.
+- **Different file name:** put the file in `captive-portal/app/static/`, change
+  the `filename=` in the `<img>` tag in `base.html`, then
+
+  ```bash
+  docker compose restart web
+  ```
+
+The page still works without the image; only the logo is missing.

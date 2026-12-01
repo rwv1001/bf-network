@@ -1,662 +1,476 @@
-# Blackfriars Network Portal — Codebase Overview
+# Codebase overview
 
-> **Note**: This document describes the **logical architecture**, data model, and business rules of the system.  
-> The implementation has been refactored into a modular structure:
-> - `app.py` is now a slim application factory
-> - Routes live in `blueprints/`
-> - Shared logic lives in `core/`
->
-> The rules and data model described below remain the authoritative reference.
+The code layout, data model and business rules of the site stack, as
+implemented. For the running services and network design see
+[SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md). The original specification, and a
+list of where this implementation differs from it, is in
+[SYSTEM_SPEC.md](SYSTEM_SPEC.md); the "Table n" numbers below refer to that
+specification.
 
-## Current Code Organisation
+## 1. Purpose
 
-| Layer              | Location                    | Responsibility |
-|--------------------|-----------------------------|----------------|
-| Application Factory| `app.py`                    | `create_app()`, config, blueprint registration, startup |
-| Public Routes      | `blueprints/portal.py`      | Captive portal, registration, user home, adoption |
-| Admin Routes       | `blueprints/admin/`         | Dashboard, user/device management |
-| Business Logic     | `core/`                     | Device utils, network control, VLAN logic, sweepers, central sync |
-| Data Model         | `models.py`                 | SQLAlchemy models |
+The system decides whether each device on the network gets full internet
+access, portal-only (captive) access, or blocked access. It supports:
 
-> The table purposes and relationships described below are stable and have not changed during the code refactor.
+- registration of devices by their users, and assignment by administrators;
+- per-e-mail-domain and per-user VLAN policies;
+- adoption of unregistered devices by users;
+- administrator approval of requests;
+- Wi-Fi and wired onboarding;
+- blocking and unblocking of users and devices;
+- ownership validation by e-mail confirmation or by password;
+- synchronisation between sites through bf-central.
 
-Network Device Registration and Access Control System
-1. Purpose
+The portal database is the source of truth for a device's state. Enforcement
+is carried out by the Kea DHCP hook, iptables DNS-hijack rules on the server,
+ACLs on the HP 5130 switches, and RADIUS MAC authentication for wired ports.
 
-This system controls whether devices connected to a network receive full internet access, captive-portal-only access, or blocked-pool access. It supports:
+## 2. Where things are
 
-device registration by users or administrators;
-per-domain and per-user VLAN access policies;
-device adoption by users;
-administrator approval workflows;
-Wi-Fi and wired Ethernet onboarding;
-blocking and unblocking of users or devices;
-DHCP lease tracking through Kea hooks;
-DNS hijacking and HP5130 ACL enforcement;
-optional password-based ownership validation;
-multi-premises synchronisation through a central server.
+Paths are under `captive-portal/app/` unless they start with another
+directory.
 
-The system treats the database as the source of truth. Network enforcement is performed through:
+| Area | Location |
+|---|---|
+| Application factory, `/health`, `/api/v1/push`, thread start-up | `app.py` |
+| Public and user routes | `blueprints/portal.py` |
+| Admin routes | `blueprints/admin/` — `dashboard.py`, `users.py`, `devices.py`, `unregistered.py`, `approvals.py`, `vlans.py`, `switch_ports.py`, `switch_health.py`, `isp_routers.py`, `traffic.py`, `pihole.py`, `firmware.py`, `backups.py`, `manage_admins.py` |
+| Registration decision | `core/registration_outcome.py` |
+| DNS hijack, switch ACL, block and unblock, port replug | `core/network.py` |
+| Ownership, leases, device state, unregistration | `core/device_utils.py` |
+| VLAN policy for users and domains | `core/user_utils.py` |
+| VLAN metadata, pool arithmetic, Kea config regeneration | `core/vlan_utils.py` |
+| Finding a request's MAC address; Wi-Fi or wired | `core/mac_utils.py` |
+| Switch SSH helper | `core/switch.py` |
+| Switch policy file for the ACL baseline | `core/hp5130_policy.py` |
+| Background sweepers and start-up tasks | `core/sweepers.py` |
+| Optional access-point ingress ACL | `core/ap_ingress_acl.py` |
+| Admin login, permissions, MFA enforcement | `core/auth.py`, `blueprints/admin/manage_admins.py` |
+| Kea control-socket client | `kea_integration.py` |
+| RADIUS CoA and Disconnect | `radius_coa.py` |
+| bf-central client | `central_client.py` |
+| Microsoft Entra sign-in for owned domains | `domain_auth.py` |
+| E-mail (Microsoft Graph) | `email_service.py` |
+| Models | `models.py` |
+| Kea DHCP hook | `kea-hooks/dynamic_subnet/dns_hijack_hook.cc` |
+| Kea config generator | `scripts/generate-kea-config.py` |
+| Scripts the hook and the portal run | `scripts/dns-hijack.sh`, `scripts/hp5130-acl.sh`, `scripts/hp5130-acl-baseline.sh`, `scripts/kea-lease-event.sh`, `scripts/unregistered-lease.sh`, `scripts/hp5130-port-lookup.sh`, `scripts/hp5130-replug.sh` |
+| RADIUS policy | `freeradius/raddb/sites-enabled/default` |
 
-Kea DHCP hooks;
-Pi iptables DNS hijack rules;
-HP5130 ACL updates;
-RADIUS MAC-to-VLAN assignments for wired devices.
-2. Core Data Tables
-Table	Purpose
-Allowable VLANs per email domain	Defines VLANs where users from a given email domain may receive full access without admin approval.
-Allowable VLANs per user	Per-user override for access VLANs. Can allow some VLANs automatically and require approval for others.
-Adoptable VLANs per email domain	Defines VLANs where users from a given email domain may adopt unregistered devices without admin approval.
-Adoptable VLANs per user	Per-user override for adoption permissions.
-MAC address status	One row per observed MAC address. Tracks access status, assigned VLAN, device type, validation state, and first-seen time.
-IP status	Tracks DHCP leases, VLAN, MAC address, blocked-pool status, and DNS hijack status.
-Users	Stores user identity, email, password, phone, registration date, and expiry date.
-MAC address users	Ownership history for MAC addresses. Active ownership is represented by end date/time = null.
-VLAN config	Defines VLAN metadata, SSID, wired availability, password requirement, subnet size, and ISP router.
-ISP routers	Maps router/VLAN/gateway/HP5130 details used for ACL and DHCP snooping configuration.
-RADIUS table	MAC-address-to-VLAN mapping used by the RADIUS server for wired Ethernet assignment. Each MAC appears at most once.
-3. Data Model Overview
+`app.py` is a factory only; business logic belongs in `core/` or a blueprint.
+Background threads create their own application context inside their loops.
+
+## 3. Data model
+
+One PostgreSQL database holds the portal tables and Kea's own tables.
+
+| Table | Spec | Purpose |
+|---|---|---|
+| `domain_policies` | 1, 4 | Per e-mail domain: VLANs allowed without approval (`allowed_vlans`), VLANs adoptable without approval (`adoptable_vlans`), `sync_to_all_sites` |
+| `users` | 2, 5, 8 | One row per user. Identity, network password hash, start and expiry dates, `blocked`, and the per-user policy overrides (`allowed_vlans_override`, `allowed_vlans_deny`, `adoptable_vlans_override`, `adoptable_vlans_deny`), `require_approval_every_device`, `sync_to_all_sites` |
+| `devices` | 6 | One row per MAC address ever seen. Access state, assigned and current VLAN, device type (`device_name`), validation state, tokens for the e-mail links, last switch port |
+| `ip_leases` | 7 | One row per (MAC, IP). Lease start and expiry, VLAN, `from_blocked_pool`, `dns_hijacked` |
+| `device_ownership` | 9 | Ownership history. The current owner is the row with `end_datetime IS NULL`. The owner is a user or an admin |
+| `vlan_mappings` | 10 | Per VLAN: name, SSID, `wired_enabled`, `require_password`, ISP router, `visible_vlans`, `allow_doh`. Subnet sizes are in `settings` (`vlan_prefix_<status>`) |
+| `isp_routers` | 11 | Per ISP router: name, subnet, uplink VLAN, gateway, switch host and port, NAT logger type |
+| *(none)* | 12 | There is no RADIUS table. FreeRADIUS reads `devices` directly |
+| `registration_requests` | — | Requests awaiting an administrator, and their outcome |
+| `unregistered_leases` | — | Current lease of each unregistered device; maintained by the Kea hook |
+| `acl_rule_allocations` | — | Switch rule number allocated to each blocked address |
+| `switch_ports`, `mac_port_cache` | — | Port roles per switch; last switch and port seen for each MAC |
+| `admins` | — | Admin accounts, permission flags, TOTP secret |
+| `settings` | — | Key/value settings |
+| `central_outbound_events` | — | Events queued for bf-central |
+| `nat_sessions`, `dns_lookups`, `dns_resolutions`, `pihole_blocked_queries` | — | Traffic logs |
+| `hosts` | — | Kea's host reservations (Kea schema). The registered and blocked markers that the DHCP hook reads live here |
+
+```mermaid
 erDiagram
-    USERS ||--o{ MAC_ADDRESS_USERS : owns
-    MAC_ADDRESS_STATUS ||--o{ MAC_ADDRESS_USERS : ownership_history
-    MAC_ADDRESS_STATUS ||--o{ IP_STATUS : has_leases
-    VLAN_CONFIG ||--o{ IP_STATUS : lease_vlan
-    VLAN_CONFIG ||--o{ ISP_ROUTERS : served_by
-    VLAN_CONFIG ||--o{ RADIUS_TABLE : assigned_vlan
-    MAC_ADDRESS_STATUS ||--o| RADIUS_TABLE : wired_assignment
+    users ||--o{ device_ownership : owns
+    admins ||--o{ device_ownership : owns
+    devices ||--o{ device_ownership : "ownership history"
+    devices ||--o{ ip_leases : "has leases"
+    devices ||--o{ registration_requests : "requested for"
+    devices ||--o| hosts : "Kea reservation"
+    isp_routers ||--o{ vlan_mappings : serves
+    domain_policies ||..o{ users : "by e-mail domain"
 
-    USERS {
-        int user_id PK
-        string email UK
-        string first_name
-        string second_name
-        string password
-        string telephone
-        datetime registration_date
-        datetime expiry_date
-    }
-
-    MAC_ADDRESS_STATUS {
-        string mac_address PK
+    devices {
+        string mac_address UK
         boolean internet_accessible
         boolean internet_blocked
         int assigned_vlan
-        string device_type
+        int current_vlan
         boolean ownership_validated
+        string registration_status
+        string device_name
+        string connection_type
+        int wired_target_vlan
         datetime first_seen
+        boolean stale
     }
-
-    IP_STATUS {
+    ip_leases {
         string ip_address
+        string mac_address
         int vlan_id
         datetime lease_start
-        string mac_address FK
         datetime lease_expiry
         boolean from_blocked_pool
         boolean dns_hijacked
     }
-
-    MAC_ADDRESS_USERS {
+    device_ownership {
         string mac_address FK
         int user_id FK
+        int admin_id FK
         datetime start_datetime
         datetime end_datetime
     }
-
-    VLAN_CONFIG {
-        string name
-        int vlan_id PK
+    users {
+        int id PK
+        string email UK
+        string network_password_hash
+        boolean blocked
+        date begin_date
+        date expiry_date
+    }
+    vlan_mappings {
+        int vlan_id UK
+        string status UK
         string ssid
-        boolean wired_allowed
-        boolean password_required
-        int subnet_size
-        string isp_router
+        boolean wired_enabled
+        boolean require_password
+        int isp_router_id FK
     }
+```
 
-    ISP_ROUTERS {
-        string name
-        string subnet
-        int vlan_id FK
-        string hp5130_port
-        boolean dhcp_snoop_trust
-        string gateway_ip
-    }
+## 4. Device state
 
-    RADIUS_TABLE {
-        string mac_address PK
-        int vlan_id FK
-    }
-4. Important State Rules
-4.1 MAC status
+### Fields on `devices`
 
-The MAC address status table is the main state table for device connectivity.
+| Field | Meaning |
+|---|---|
+| `internet_accessible = true` | The portal has released the device: removal of the DNS hijack and of the switch block has been requested for its current address |
+| `internet_accessible = false` | The device is known not to have access: wrong VLAN, refused, or unblocked but not yet eligible |
+| `internet_accessible = null` | No decision, or no active lease. The device is captive |
+| `internet_blocked = true` | Blocked by an administrator (or by a rejected request). Gets a blocked-pool address at its next lease |
+| `assigned_vlan` | The VLAN on which the device is allowed access. Set on registration, approval, assignment or adoption; cleared on unregistration |
+| `current_vlan` | The VLAN of the device's most recent lease; written by the Kea hook on every lease event |
+| `ownership_validated` | The owner has proved the device is theirs: by clicking **Accept** in the confirmation e-mail, by passing the password step, or because an administrator assigned it |
+| `wired_target_vlan` | For a wired device waiting to move: the VLAN RADIUS should give it |
+| `stale` | Soft-deleted: set when an administrator deletes the device, the owner unregisters it from the e-mail link or abandons it, or bf-central unregisters it. Ignored by RADIUS; cleared when the device is registered again |
 
-Field	Meaning
-internet_accessible = true	The device currently has full internet access. This must only be set after DNS hijacks and HP5130 ACL blocks have actually been removed.
-internet_accessible = false	The device is known not to have full access, usually because it is on the wrong VLAN, has not passed required validation, or has been refused access.
-internet_accessible = null	No final decision has been made, or the device has no active lease. Kea/captive portal should keep the device captive or blocked.
-internet_blocked = true	The device is explicitly blocked and should be placed in the blocked pool where possible.
-internet_blocked = null/false	The device is not explicitly blocked, but may still lack access because it is unregistered, awaiting approval, on the wrong VLAN, or unvalidated.
-Assigned VLAN	The VLAN where the device is permitted to have access. This should only be non-null when there is an active owner in MAC address users.
-ownership_validated	Indicates that the user has confirmed ownership or entered the required password for VLANs requiring validation.
-4.2 Access invariant
+`registration_status` is derived from these by `sync_registration_status()` and
+exists for display and for RADIUS:
 
-A device should only have full internet access when all of the following are true:
+| Status | Condition |
+|---|---|
+| `blocked` | `internet_blocked` is true |
+| `registered` | `internet_accessible` is true and `assigned_vlan` is set |
+| `wrong_vlan` | `internet_accessible` is false and `assigned_vlan` is set |
+| `pending` | Anything else |
 
-it is actively registered to a user;
-it is not explicitly blocked;
-its current VLAN equals Assigned VLAN;
-if the VLAN requires a password, ownership_validated = true;
-the current lease is not from the blocked pool;
-DNS hijack rules have been removed;
-HP5130 ACL blocks have been removed;
-only then is internet_accessible set to true.
-5. VLAN Policy Resolution
+The Kea lease-event script also moves a device between `registered` and
+`wrong_vlan` when it sees a lease on a VLAN other than, or again equal to,
+the assigned one.
 
-There are two related permission systems:
+### When a device has access
 
-Connection access: whether a user may connect a device on a VLAN and receive full access without admin approval.
-Adoption access: whether a user may adopt an unregistered device on a VLAN without admin approval.
+A device has full access when all of these hold:
 
-Both use the same resolution pattern:
+- it has a current owner and an `assigned_vlan`;
+- it is not blocked, and nor is its address in a blocked pool;
+- it is on its assigned VLAN;
+- its Kea reservation exists (the portal adds it only after any required
+  password step or approval);
+- the DNS hijack rule and the switch deny rule for its address are gone.
 
+The portal sets `internet_accessible = true` when it asks for the last of
+these. The switch change is queued, so the pages do not report success until
+`_access_enforcement_cleared()` finds the lease's `dns_hijacked` false and no
+`acl_rule_allocations` row for the address.
+
+The DNS hijack and the switch block are always added and removed together.
+
+## 5. VLAN policy
+
+There are two permissions, resolved the same way: *access* (may the user
+register a device on this VLAN without approval) and *adoption* (may the user
+adopt an unregistered device on this VLAN without approval).
+
+```
+effective = (domain policy VLANs ∪ user override VLANs) − user deny VLANs
+```
+
+`core/user_utils.py: effective_vlan_sets()`. A user entry therefore wins over
+the domain policy in both directions. Two further per-user settings can force
+approval when a registered device asks to change network:
+`require_approval_every_device`, and
+`network_password_approval_mode = 'admin_required'` on a password-protected
+VLAN.
+
+## 6. DHCP
+
+Pools and the hook's decisions are described in
+[SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md#4-dhcp-pools). In outline:
+
+```mermaid
 flowchart TD
-    A[User requests access or adoption on selected VLAN] --> B{User-specific rule exists?}
-    B -->|VLAN in user's Allowable VLANs| C[Allow without admin approval]
-    B -->|VLAN in user's Needing Approval VLANs| D[Require admin approval]
-    B -->|No relevant user override| E{Email domain rule exists?}
-    E -->|VLAN allowed for domain| C
-    E -->|No domain rule or VLAN not listed| D
-
-User-specific policy overrides domain policy. A user override can therefore allow a VLAN that the domain does not allow, or require approval for a VLAN that the domain would otherwise allow.
-
-6. DHCP / Kea Behaviour
-
-When a device connects, Kea receives DHCP traffic and updates the database. The behaviour depends on whether the MAC is known, whether the device is blocked, and whether the current lease is in the correct pool.
-
-flowchart TD
-    A[Device sends DHCPDISCOVER] --> B{MAC exists in MAC status?}
-
-    B -->|No| C[Create MAC row with first_seen; other fields null]
-    C --> D[Offer IP from main pool]
-    D --> E[Create IP lease row]
-    E --> F[Apply DNS hijack and HP5130 ACL block]
-    F --> G[DHCP ACK; captive portal appears]
-
-    B -->|Yes| H{internet_blocked = true?}
-
-    H -->|Yes| I{Active blocked-pool lease exists?}
-    I -->|Yes| J[Renew blocked-pool lease]
-    I -->|No| K[Expire active non-blocked lease if present]
-    K --> L[Offer blocked-pool IP]
-    L --> M[Create or renew blocked lease]
-    M --> N[DHCP ACK]
-
-    H -->|No| O{Active non-blocked lease exists?}
-    O -->|Yes| P[Renew non-blocked lease]
-    O -->|No| Q[Expire active blocked lease if present]
-    Q --> R[Offer non-blocked-pool IP]
-    R --> S[Evaluate Assigned VLAN, validation, block state]
-    S --> T{internet_accessible true?}
-    T -->|Yes| U[No hijack/block required]
-    T -->|No or null| V[Apply DNS hijack and HP5130 ACL block]
-    U --> W[DHCP ACK]
-    V --> W
-DHCPREQUEST renewal rule
-
-If a device tries to renew an IP from the wrong pool, Kea should expire the existing lease and issue a DHCP NAK.
-
-Examples:
-
-device has a non-blocked-pool IP but internet_blocked = true;
-device has a blocked-pool IP but internet_blocked is no longer true.
-
-The NAK should cause the device to issue a new DHCPDISCOVER, after which the normal DHCPDISCOVER flow applies.
-
-7. Wi-Fi Registration Flow
-
-When an unregistered device connects over Wi-Fi:
-
-Kea creates or updates lease information.
-DNS hijack and HP5130 ACL block are applied.
-The device is redirected to the captive portal.
-The user submits:
-first name;
-second name;
-email;
-telephone number;
-device type;
-user agreement.
-The portal creates or updates the user record.
-The portal records the device type.
-The selected VLAN is the VLAN the device is currently connected to.
-The system checks connection-access policy.
-If approval is not required:
-Assigned VLAN is set;
-ownership row is created in MAC address users;
-access can be granted once validation and block-removal conditions are satisfied.
-If approval is required:
-the admin receives an approval email;
-Assigned VLAN remains null until the admin decides.
-8. Wired Ethernet Registration Flow
-
-For Ethernet devices:
-
-If RADIUS already has a MAC/VLAN pair, the HP5130 assigns the device to that VLAN.
-DHCP then proceeds as with Wi-Fi.
-If the device is unknown, it initially lands in the captive/blocked environment.
-During registration, the user or admin must select a VLAN from VLANs where Wired allowed = true.
-When an admin assigns a wired device:
-Assigned VLAN is set;
-the RADIUS table is updated;
-hp5130-replug.sh is queued for the port;
-no immediate DNS/ACL unblock is required while the device remains on VLAN 250 or another captive VLAN.
-9. Captive Portal Behaviour
-
-The captive portal root page attempts to identify the client MAC address.
-
-flowchart TD
-    A[Open captive portal root] --> B{Can determine client MAC?}
-
-    B -->|No| C[Redirect to HTTPS login page]
-    C --> D[Email + password]
-    D --> E{Password correct?}
-    E -->|No| F[Retry or forgot-password flow]
-    E -->|Yes| G[MFA setup or MFA challenge]
-    G --> H[Redirect to user_home]
-
-    B -->|Yes| I{Active ownership row exists?}
-    I -->|No| J[Show device registration form]
-    I -->|Yes| K{VLAN requires password and ownership not validated?}
-    K -->|Yes| L[Ask user to set or enter password]
-    L --> M[Set ownership_validated = true on success]
-    K -->|No| N[Evaluate access state]
-    M --> N
-
-    N --> O{internet_blocked = true?}
-    O -->|Yes| P[Show blocked-device message and admin contact link]
-    O -->|No| Q{Assigned VLAN}
-    Q -->|Null| R[Show pending admin review message]
-    Q -->|Different from current VLAN| S[Tell user to reconnect to assigned VLAN]
-    Q -->|Matches current VLAN| T{internet_accessible}
-    T -->|true| U[Show full-access message and user_home link]
-    T -->|false| V[Show refused or unavailable access message]
-    T -->|null| W[Remove hijack/ACL if eligible, then set accessible true]
-Password-required VLANs
-
-If a VLAN has Password required = true, full access requires ownership_validated = true.
-
-If the user has no password set:
-
-send them a password setup email;
-display a message telling them to set a password;
-poll until the password exists;
-then prompt for the password.
-
-If the password is correct, set ownership_validated = true.
-
-10. Granting Full Access
-
-Full access is granted by removing all active enforcement for the device’s current IP:
-
-remove Pi iptables DNS hijack rule;
-set DNS hijacked = false in IP status;
-remove HP5130 ACL block for the IP on the relevant VLAN;
-only after successful synchronous removal, set internet_accessible = true.
-
-This ordering is important: internet_accessible = true must mean that full access is actually in place.
-
-11. Blocking and Unblocking
-11.1 Blocking a device
-
-When a device is blocked:
-
-set internet_accessible = null;
-set internet_blocked = true;
-if the device has a non-expired lease:
-apply DNS hijack;
-set DNS hijacked = true;
-apply HP5130 ACL block;
-on the next DHCP renewal, the device should be moved into the blocked pool.
-11.2 Unblocking a device
-
-When a device is unblocked:
-
-set internet_blocked = null or false;
-inspect active leases;
-if the device is on its assigned VLAN, validated if necessary, and not in the blocked pool:
-remove DNS hijack;
-remove HP5130 ACL block;
-set internet_accessible = true;
-if it is on the wrong VLAN or not validated:
-keep enforcement in place;
-set internet_accessible = false;
-if it currently has a blocked-pool lease:
-tell the user to disconnect and reconnect so Kea can issue a non-blocked-pool lease.
-
-For Ethernet devices, also queue hp5130-replug.sh so the port can be reassigned correctly.
-
-12. Admin Dashboard
-
-The dashboard has three main sections.
-
-12.1 Unregistered devices
-
-Shows MAC addresses that do not currently have an active ownership row.
-
-For each device, display:
-
-MAC address;
-first-seen time;
-most recent IP address;
-lease start and expiry;
-current VLAN where known.
-
-The admin can assign a device to a user and VLAN.
-
-For Wi-Fi devices:
-
-the default VLAN is the current Wi-Fi VLAN;
-the admin may choose another VLAN except VLAN 250;
-if chosen VLAN differs from the current VLAN, set internet_accessible = false;
-if chosen VLAN matches current VLAN, remove hijack/ACL synchronously and then set internet_accessible = true.
-
-For Ethernet devices:
-
-no VLAN is preselected;
-admin must choose a wired-allowed VLAN;
-update Assigned VLAN;
-update RADIUS table;
-queue hp5130-replug.sh.
-12.2 Users
-
-Shows all users with:
-
-email;
-full name;
-registration date;
-expiry date;
-owned MAC addresses;
-current IPs;
-connectivity status;
-number of owned devices;
-connection VLAN permissions;
-adoption VLAN permissions.
-
-Display convention for VLAN permissions:
-
-Style	Meaning
-Italic	Allowed by email-domain policy.
-Bold	Allowed by user-specific override.
-Strikethrough	User-specific override requires approval.
-Combined styles	Multiple policy effects apply.
-
-Each user has:
-
-edit button;
-block/unblock button.
-
-Blocking a user blocks all actively owned devices.
-Unblocking a user applies the normal device-unblock logic to each active device.
-
-12.3 Registered devices
-
-Shows ownership-history rows from MAC address users.
-
-Rows with end date/time != null are greyed out.
-
-For each row, show:
-
-user;
-MAC address;
-current or latest IP;
-lease start and expiry;
-device type;
-first-seen time;
-connectivity status.
-
-For active rows, provide:
-
-block;
-unblock;
-reassign;
-unregister.
-13. Reassignment, Unregistration, and Abandonment
-13.1 Reassign device
-
-When an admin reassigns a device:
-
-set the old ownership row’s end date/time to now;
-create a new ownership row for the new user;
-keep the MAC address history intact;
-update the registered-devices and users views via AJAX.
-13.2 Unregister device
-
-When an admin unregisters a device:
-
-if the device currently has full access and an active lease, apply DNS hijack and HP5130 ACL block;
-clear from MAC address status:
-internet_accessible;
-Assigned VLAN;
-device type;
-ownership_validated;
-delete any RADIUS row for the MAC;
-close the active ownership row in MAC address users;
-move the device from registered to unregistered in the UI.
-13.3 User abandons device
-
-When a user abandons a device:
-
-warn that the device will lose internet access;
-if confirmed and the device has an active lease:
-apply DNS hijack;
-apply HP5130 ACL block;
-set DNS hijacked = true;
-close the ownership row;
-reset MAC status fields;
-set first_seen to the current time so it appears as newly unregistered.
-14. User Home Page
-
-The user home page allows a logged-in user to:
-
-edit name and telephone number;
-change password;
-view owned devices;
-abandon owned devices;
-view adoptable unregistered devices.
-
-For unregistered devices:
-
-if the user can adopt the device’s VLAN without approval, show the MAC address;
-if admin approval is required, show only the first-seen date/time;
-adoption permissions are calculated using the domain and user adoption policy tables.
-
-When the user adopts a device:
-
-flowchart TD
-    A[User clicks Adopt] --> B{Approval required?}
-    B -->|No| C[Assign MAC to user]
-    C --> D[Set Assigned VLAN]
-    D --> E[Remove DNS hijack and ACL if eligible]
-    E --> F[Set internet_accessible = true]
-
-    B -->|Yes| G[Email admin approval request]
-    G --> H[Admin reviews]
-    H -->|Approve| C
-    H -->|Decline| I[Keep captive or blocked]
-15. Admin Review Links
-
-Admin approval pages are used for registration or adoption requests requiring review.
-
-The admin can:
-
-accept access to the VLAN the device is currently connected to;
-decline the request;
-decline the requested VLAN but assign a different VLAN;
-provide an optional explanation.
-
-If a different VLAN is assigned, the user is told to reconnect to the assigned VLAN.
-
-16. Subnet and Pool Changes
-
-When a VLAN subnet prefix changes, the system must update:
-
-main pool range;
-blocked pool range;
-DNS hijack ranges;
-HP5130 ACL block ranges.
-
-If the subnet becomes smaller:
-
-active blocked-pool IPs may need individual DNS hijack and ACL rules.
-
-If the subnet becomes larger:
-
-devices with internet_accessible = true that now fall inside the blocked pool need temporary manual allow overrides;
-once their leases expire and they receive main-pool IPs, those overrides should be removed.
-17. Expired Lease Cleanup
-
-A background cleanup process runs every few seconds.
-
-It should:
-
-find expired leases in IP status;
-remove DNS hijacks for expired IPs;
-remove HP5130 ACL blocks for expired IPs;
-set DNS hijacked = false;
-for MACs with no active leases, set internet_accessible = null.
-flowchart TD
-    A[Periodic lease cleanup] --> B[Find expired leases]
-    B --> C{DNS hijacked or ACL block exists?}
-    C -->|Yes| D[Remove DNS hijack and HP5130 ACL]
-    C -->|No| E[No network cleanup needed]
-    D --> F[Set DNS hijacked = false]
-    E --> G[Check MAC active leases]
-    F --> G
-    G --> H{MAC has active lease?}
-    H -->|No| I[Set internet_accessible = null]
-    H -->|Yes| J[Leave MAC access state unchanged]
-18. Multi-Premises Synchronisation
-
-The system supports multiple local premises and a central server.
-
-Each premise has its own local database and enforcement infrastructure. The central server stores cross-site registration and block state.
-
-18.1 Registration propagation
-
-When a device registers at premise A:
-
-premise A stores the local registration;
-premise A queues a registration message to the central server;
-the queued message is retried until acknowledged;
-the central server stores the registration and records that the device exists at premise A.
-
-When the device later appears at premise B:
-
-premise B does not recognise the MAC locally;
-premise B asks the central server;
-the central server returns registration details and block status;
-premise B stores the registration locally;
-the central server records that the device is now known at premises A and B.
-18.2 Block propagation
-
-When an admin blocks a device at premise A:
-
-premise A applies local DNS hijacks and ACL blocks;
-premise A sets internet_blocked = true;
-premise A queues a block message to the central server;
-the central server fans out the block to other premises where the device is registered;
-other premises apply the block if the device has an active lease;
-if the device has no active lease, internet_blocked = true ensures it will be placed in the blocked pool when it next connects.
-
-The central server does not send the block back to the originating premise, and does not send it to premises where the device is not registered.
-
-18.3 Device arrives at a new premise while blocked
-
-If the device connects at premise C and the central server is reachable:
-
-premise C asks the central server about the MAC;
-central server returns registration details and blocked status;
-premise C stores the registration;
-premise C keeps captive/block enforcement in place;
-premise C sets internet_blocked = true.
-
-If the central server is unavailable:
-
-premise C queues the registration query/update;
-the device remains captive or blocked locally;
-once the central server responds, premise C applies the returned blocked state.
-18.4 Deregistration propagation
-
-When a device is deregistered because of user rejection, admin deletion, timeout, or abandonment:
-
-the central device entry is deleted or marked inactive;
-the central server fans out the deregistration to all premises where the device is known;
-each premise:
-clears internet_accessible;
-clears Assigned VLAN;
-clears device type;
-clears ownership_validated;
-deletes any RADIUS row;
-closes the active ownership row in MAC address users.
-18.5 Multi-site sync diagram
+    A[DHCPREQUEST: lease committed or renewed] --> B{Kea reservation for this MAC?}
+    B -->|No| C{Portal has it registered and not blocked?}
+    C -->|Yes| D[Re-insert the reservation into hosts]
+    D --> F
+    C -->|No| E[Unregistered: hijack DNS, block address, record in unregistered_leases]
+    B -->|Yes| G{Reservation has class BLOCKED?}
+    G -->|Yes| H{Address in blocked pool?}
+    H -->|No, on renewal| N[Delete lease, DHCPNAK]
+    H -->|Yes| I[Hijack DNS; range rules already deny the pool]
+    G -->|No| J{Address in blocked pool?}
+    J -->|Yes, on renewal| N
+    J -->|No| F{On assigned VLAN?}
+    F -->|Yes| K[Remove hijack and block]
+    F -->|No| L[Hijack DNS, block address]
+    E --> M[kea-lease-event.sh updates devices and ip_leases]
+    I --> M
+    K --> M
+    L --> M
+```
+
+The hook reads Kea reservations (`hosts`) for the registered and blocked
+markers, and the portal's `devices` table for `assigned_vlan`. The portal
+writes the reservations through the Kea control socket:
+`register_mac()` on registration, `set_block_status()` on block and unblock,
+`delete_all_reservations_for_mac()` on unregistration.
+
+Rules are applied only when a lease is really committed, not when an address
+is merely offered.
+
+## 7. Registration through the portal
+
+`blueprints/portal.py: register()`.
+
+1. Identify the device from the request's source address.
+2. Create or update the `users` row (existing names and phone number are
+   replaced only by non-empty values) and the `devices` row.
+3. If the device has a different current owner, close that ownership. Open an
+   ownership row for this user. A new owner starts with
+   `ownership_validated` cleared.
+4. Call `decide_registration_outcome()` with the selected VLAN (the VLAN the
+   device is on for Wi-Fi, the chosen VLAN for wired), the user's effective
+   allowed VLANs, whether the VLAN requires a password, and whether ownership
+   is already validated.
+5. **Password step**, if required: the network password, or for an owned
+   e-mail domain the domain password (optionally with device-code MFA).
+   Success sets `ownership_validated = true`. A user with no network password
+   is e-mailed a link to set one, and the page waits.
+6. **Approval**, if required: a `registration_requests` row is created (any
+   earlier pending request for the device is marked superseded) and the
+   administrators are e-mailed a link to it. `assigned_vlan` stays null.
+7. **Otherwise** register now: set `assigned_vlan`; add the Kea reservation;
+   for Wi-Fi delete the Kea lease, for wired send a CoA and bounce the port;
+   remove the hijack and the block from the device's address; set
+   `internet_accessible = true`; e-mail the user; queue the registration for
+   bf-central.
+8. If ownership is not validated at that point, the e-mail carries **Accept**
+   and **Reject** links and a deadline (`WIFI_CONFIRM_TIMEOUT_SEC`). Accepting
+   sets `ownership_validated`; rejecting, or missing the deadline, unregisters
+   the device.
+
+The read-only `/register/preview-outcome` endpoint calls the same decision
+function, so the text shown before submission cannot drift from what happens.
+
+## 8. Wired devices
+
+`freeradius/raddb/sites-enabled/default`. On MAC authentication RADIUS runs:
+
+```sql
+SELECT COALESCE(wired_target_vlan, assigned_vlan, current_vlan)
+FROM devices
+WHERE (registration_status = 'registered'
+       OR (registration_status = 'wrong_vlan'
+           AND (wired_target_vlan IS NOT NULL OR assigned_vlan IS NOT NULL)))
+  AND NOT stale AND mac_address = <calling station>
+```
+
+- A result is returned as the port's VLAN.
+- No result: the port is put on the wired-unregistered VLAN with
+  `Filter-Id = 3002`, the per-port pre-auth ACL.
+
+To move a device the portal updates the `devices` row, sends a
+Change-of-Authorization straight to the switch the device is on
+(`mac_port_cache.switch_host`, UDP 3799), and, if `SWITCH_REPLUG_ENABLED` is
+true, bounces the port with `scripts/hp5130-replug.sh` so that it
+re-authenticates. See
+[freeradius/COA_SETUP.md](freeradius/COA_SETUP.md).
+
+A device on the management VLAN (for example plugged into an access-point
+port) is treated as wired.
+
+## 9. What the portal shows
+
+`/api/device-status` drives the registration page:
+
+| Status returned | Meaning |
+|---|---|
+| `no_mac` | The request did not come from a leased address |
+| `unregistered` | No device row or no current owner: show the form |
+| `blocked` | `internet_blocked` is true |
+| `need_password` / `mfa_pending` | The VLAN requires a password and ownership is not validated; or a Microsoft sign-in is in progress |
+| `pending_approval` | `assigned_vlan` is null: waiting for an administrator |
+| `wrong_vlan` | Assigned to another VLAN; the response names its SSID |
+| `accessible` | Released, and enforcement confirmed cleared |
+| `pending` | Released or being released, enforcement not yet confirmed cleared |
+| `access_refused` | `internet_accessible` is false |
+| `blocked_pool` | Unblocked, but still holding a blocked-pool address: reconnect |
+
+If the device is eligible and its lease is still marked hijacked, this
+endpoint itself removes the hijack and the block and sets
+`internet_accessible`.
+
+User sign-in (`/login`) and the home and adoption pages are available only
+from an address Kea has leased.
+
+## 10. Blocking and unblocking
+
+`core/network.py: apply_device_block()` and `apply_device_unblock()`; full
+sequence in [BLOCKED_POOL_IMPLEMENTATION.md](BLOCKED_POOL_IMPLEMENTATION.md).
+
+- Block: set `internet_blocked`; put class `BLOCKED` and a reserved
+  blocked-pool address on the Kea reservation; delete the lease; hijack and
+  block the current address; notify bf-central.
+- Unblock: adopt the current VLAN as the assigned VLAN; clear
+  `internet_blocked`; remove the `BLOCKED` class; release the address if the
+  device is eligible and not in the blocked pool, otherwise mark it
+  `internet_accessible = false`.
+- Blocking a user blocks each device they own. Unblocking a user does not
+  unblock devices. A device cannot be unblocked while its owner is blocked.
+- Rejecting a registration request sets `internet_blocked` on the device.
+
+## 11. Admin dashboard
+
+`blueprints/admin/dashboard.py` and the files beside it.
+
+- **Pending requests.** Approve (choosing the VLAN) or reject (with a reason).
+- **Unregistered devices.** Devices with no current owner. **Assign** gives a
+  device to a user or an admin on a chosen VLAN and marks ownership validated.
+  If the device is on that VLAN with a usable lease it is released at once;
+  otherwise it is marked `wrong_vlan`, and a wired device gets a CoA and a port
+  bounce.
+- **Users.** Add, edit, import from and export to CSV, block, unblock,
+  delete. Each user's effective access and adoption VLANs are shown with the
+  source of each (domain policy, user override, user deny).
+- **Registered devices.** Block, unblock, reassign (owner, VLAN, name), change
+  VLAN for wired devices, delete (unregister), disconnect.
+- **Fixed IPs.** Reserve an address for a registered device.
+- **Domain policies.** Allowed and adoptable VLANs per e-mail domain.
+
+Tables are filtered, sorted and paged by fetching fragments.
+
+## 12. Reassign, unregister, abandon
+
+| Action | Code | Effect |
+|---|---|---|
+| Reassign | `admin/devices.py: reassign_device` | Close the ownership row, open one for the new owner; optionally change VLAN (Kea reservation, and CoA plus port bounce for wired) and name; notify bf-central |
+| Unregister (**Reject** link, missed accept deadline) | `core/device_utils.py: unregister_device` | If the device holds a main-pool address, hijack and block it for the rest of the lease; delete all Kea reservations and the lease; Disconnect for wired; close ownership; clear `assigned_vlan`, `internet_accessible`, `internet_blocked`, `ownership_validated`, device type and tokens; notify bf-central |
+| Unregister (admin **Delete**) | `admin/devices.py: delete_device` | The same steps, applied when the device currently has access; also clears `current_vlan` and marks the device `stale` |
+| Unregister (link in the e-mail) | `portal.py: unregister` | The same steps, removing the Kea reservation for the device's VLAN; marks the device `stale`; a wired device is sent a CoA to the unregistered VLAN |
+| Abandon (user home page) | `portal.py: user_home` | Hijack and block the address; clear the fields above; reset `first_seen` to now; mark `stale`; close ownership; remove the Kea reservation; notify bf-central |
+
+The `devices` row is always kept.
+
+## 13. User home page and adoption
+
+Signed-in users (network password, or automatically from a device whose
+ownership is validated) can edit their name and phone number, see and abandon
+their devices, and adopt unregistered devices. Changing the network password
+is offered only to a user who signed in with it.
+
+- A device on a VLAN in the user's effective adoption set can be adopted at
+  once: ownership opened and validated, Kea reservation added, address
+  released, and for a wired device a CoA to the chosen VLAN.
+- A device on another VLAN can be requested; that creates a
+  `registration_requests` row and e-mails the administrators.
+- Users with `require_approval_every_device` always go through approval.
+
+## 14. Subnet and VLAN changes
+
+`admin/vlans.py`. Saving the VLAN page validates VLAN ids and subnet overlaps,
+writes `scripts/scriptdata/hp5130-policy.json`, and starts a background job
+that pushes the switch ACL baseline, re-applies every per-device block,
+refreshes the Pi trunk ports and the mDNS reflector, and — when a prefix
+changed — regenerates the Kea config, resets the server's interface masks,
+refreshes the blocked-pool hijack rules and restarts Kea.
+
+## 15. Background jobs
+
+`core/sweepers.py`.
+
+- **Lease sweeper** (20 s): for each expired `ip_leases` row, remove the
+  hijack and the switch rule and delete the row; set `internet_accessible`
+  to null for unblocked devices with no active lease.
+- **Confirmation sweeper** (30 s): unregister devices whose accept deadline
+  has passed.
+- **Start-up**: switch port discovery, ACL baseline and re-push of blocks,
+  blocked-pool hijack rules, host firewall, prefix map, access-point port
+  settings.
+
+## 16. Multi-site synchronisation
+
+`central_client.py`. Enabled by `CENTRAL_API_URL`, `CENTRAL_API_KEY` and
+`CENTRAL_SITE_ID`.
+
+```mermaid
 sequenceDiagram
-    participant A as Premise A
-    participant C as Central Server
-    participant B as Premise B
-    participant X as Premise C
+    participant A as Site A
+    participant C as bf-central
+    participant B as Site B
 
-    A->>A: Register device locally
-    A->>C: Queue registration update
-    C-->>A: Acknowledge registration
-
-    B->>C: Unknown MAC; request registration
-    C-->>B: Return registration details
-    B->>B: Store local registration
-    B->>C: Confirm device now present at B
+    A->>A: Device registered
+    A->>C: POST /api/v1/event device_registered (queued, retried)
+    C-->>A: Accepted, with current block state
+    C->>B: POST /api/v1/push import_user_device (user flagged for all sites)
+    B->>B: Create user, device, ownership, Kea reservation
 
     A->>A: Admin blocks device
-    A->>C: Queue block instruction
-    C->>B: Fan out block instruction
-    B->>B: Apply block if active lease exists
-    B-->>C: Confirm block applied
+    A->>C: POST /api/v1/event device_blocked
+    C->>B: POST /api/v1/push block_device
+    B->>B: apply_device_block (no echo back to central)
+```
 
-    X->>C: Unknown MAC; request registration
-    C-->>X: Return registration + blocked status
-    X->>X: Store registration and keep blocked
-19. Operational Principles
-The database is the source of truth.
-internet_accessible = true must only be set after enforcement has actually been removed.
-Blocking should be immediate for active leases and persistent for future leases.
-Unblocking may require the user to reconnect if the device currently has a blocked-pool IP.
-User-specific VLAN rules override email-domain rules.
-Ownership history must be preserved rather than overwritten.
-Wired assignment requires RADIUS updates and usually a port replug.
-Expired leases must be cleaned up so old hijacks and ACLs do not affect future devices.
-Multi-site messages must be queued and retried until acknowledged.
-Central-server state must include registrations, blocked devices, and blocked users so that premises remain synchronised.
-20. Main End-to-End Flow
-flowchart TD
-    A[Device connects] --> B[DHCP handled by Kea]
-    B --> C{Known MAC?}
-    C -->|No| D[Create MAC row and captive lease]
-    C -->|Yes| E[Evaluate block and lease state]
-    D --> F[Captive portal]
-    E --> F
+- Outbound events: `device_registered`, `device_blocked`, `device_unblocked`,
+  `device_unregistered`, `device_reassigned`, `device_vlan_changed`,
+  `user_blocked`, `user_unblocked`, `user_updated`. They are stored in
+  `central_outbound_events` and sent by a worker every
+  `CENTRAL_POLL_INTERVAL_SEC`; a registration is also sent immediately.
+  Events stay pending until central accepts them. Sent events are pruned
+  after 48 hours. Turning on "sync to all sites" for a user re-sends the user
+  and each device they own here.
+- Inbound pushes (`/api/v1/push`, authenticated by `CENTRAL_PUSH_SECRET`):
+  `block_device`, `unblock_device`, `block_user`, `unblock_user`,
+  `import_user_device`, `import_user`, `update_user`, `update_device_vlan`,
+  `reassign_device`, `unregister_device`.
+- On start-up a site pulls users and devices flagged for all sites from
+  `/api/v1/bootstrap`.
+- During registration the portal looks the e-mail address up at
+  `/api/v1/user/<email>` to pre-fill details and pick up the network password
+  hash.
+- A user is replicated to every site if `users.sync_to_all_sites` is set, the
+  domain policy has `sync_to_all_sites`, or the domain is in
+  `DOMAIN_AUTH_PROVIDERS`.
 
-    F --> G{Registered owner?}
-    G -->|No| H[User registration or admin assignment]
-    G -->|Yes| I[Check VLAN, validation, block state]
+The DHCP hook does not consult bf-central. `scripts/central_import.py` and
+`central_client.lookup_device_at_central()` remain from an earlier design in
+which it did, and are not called.
 
-    H --> J{Approval required?}
-    J -->|Yes| K[Admin review]
-    J -->|No| L[Assign VLAN and owner]
+## 17. Principles
 
-    K -->|Approve| L
-    K -->|Decline or assign different VLAN| M[Keep captive or tell user correct VLAN]
-
-    L --> I
-    I --> N{Eligible for full access?}
-    N -->|No| O[Keep DNS hijack / ACL block]
-    N -->|Yes| P[Remove DNS hijack and ACL synchronously]
-    P --> Q[Set internet_accessible = true]
+- The portal database is the source of truth for device state; the switch is
+  the source of truth for switch port roles.
+- The DNS hijack and the switch block are applied and removed as a pair.
+- A device keeps its address through registration.
+- Blocking is immediate on the current address and permanent through the
+  blocked pool.
+- Ownership history is appended to, never overwritten.
+- User policy overrides domain policy.
+- Expired leases are cleaned up so that old rules never affect the next
+  holder of an address.
+- Messages to bf-central are queued and retried until accepted.

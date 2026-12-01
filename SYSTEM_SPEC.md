@@ -1,3 +1,8 @@
+> **This is the original specification**, kept as written (it is the same text as `MACRegistrationSpec.docx`).
+> It describes the intended behaviour, not necessarily what the code does today.
+> Where the implementation differs is listed in [Implementation vs specification](#implementation-vs-specification) at the end.
+> For the system as built see [SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md) and [CODEBASE.md](CODEBASE.md).
+
 In order to summarize how this system should behave, we need the following tables of variables
 1)	Allowable VLANS per email domain table. For each domain policy, there is an entry in this table with columns ‘email domain’ and ‘VLANS’. The ‘VLANS’ column consists of a list of VLANs for the email domain. E.g. in one row, you might have ‘email domain’=english.op.org, and ‘VLANS’= ‘10, 20’. This is interpreted to mean that a user with email domain english.op.org can connect to VLANs 10 and 20 and have full internet access without the need of the administrator to approve full internet access. 
 2)	Allowable VLANS per user table. For each user in the system, there is an entry in this table with columns ‘user_id’, ‘Allowable VLANs’, and ‘Needing Approval VLANs’. E.g. in one row, you might have user_id=5 (corresponding to user with email joe.blogs@english.op.org), ‘Allowable VLANs’= ‘10, 30’ and ‘Needing Approval VLANs’ = ‘20, 40’. In this case, user joe.blogs@english.op.org has full access to the internet from VLANs 10 and 30 without the need for admin approval, but would need admin approval to gain full access from VLANs 20 and 40. So, the row for joe.blogs@english.op.org overrides the VLAN 20 setting for english.op.org in table 1.
@@ -91,3 +96,87 @@ b.	If the subnet is made larger, MACs that have ‘internet accessible’ true b
 A final bit of book keeping is needed: the removal of all blocks/hijacks for expired leases in table 7: there should be a routine that looks through table 7 every few seconds to remove blocks on expired leases. It then sets ‘internet accessible’ to null for any MAC addresses in table 6 for which there are no active leases.
 Here is an account of how to register on one site and allow automatic registration on another site: 
 •	Suppose my organization has three premises, A, B, and C. The user connects to premise A and registers there. This results in the registration details being forwarded to the central server. This message should be queued so that if the central server is down, it will try to send the message again. It will stop trying once it has received a registration response from the central server. The user then goes to premise B, connects to the same wifi network. The local network doesn't recognize the device so consults the central server and finds the registration there so updates the local network at premise B with the registration details and also updates the central server to say that these registration details are now on premises A and B. The admin then blocks this device on site A. This results in the usual ACLs on the HP5130s and hijacks on the premise A network. It also results in a message being queued to send to the central server with the block instruction (and will wait for a response to know the instruction has been carried out). The central server will then queue a message to the other local networks which have this device registered with it - so it will contact the network on premise B. It knows not to send the block instruction to A, because that's where the original instruction came from, and it knows not to send the block instruction to C because the network at that premises doesn't have the registration of the device there so there is nothing to block. When premise B receives the block instruction, it will check if the device has an active lease, and if so apply an ACL block on the HP5130s at B and put a hijack on B's pi. It will also set the internet blocked flag to true. A message should then be sent to the central server to say the block is in place. If there isn't an active lease at B, the internet blocked flag will mean that if the user should try to connect this device, then it will be placed in the blocked pool. Regarding premise C, if the user tries to connect there, it won't have the details, so it will consult the central server. Assuming there is no timeout, it will receive the registration details but also be told that the device is blocked. So the blocks and dns hijack that are intially in place for devices that first connect to the network won't be removed. Also the 'internet blocked' flag will be set on premises C so that the user is told that their device is blocked. On the other hand, if there is a timeout because the central server is down, a message is queue with the registration details and when the central server eventually receives the message it will see that the device has been blocked and will send a response to C saying the device needs to be blocked. Of course, now the central server database would also be updated to say this device is registered (and blocked) at premises A, B, and C. There would also need to be a corresponding process whereby a device could be unblocked. Also, the central database also needs to keep track of blocked users, and so these would need to be sychronized across the different premises in an analogous way to how the device registration details are synchronized across different premises. In the case when a device is deregistered either by a timeout on not accepting the registration by the user, or the user rejecting the registration, or the admin deleting a device, this should result in the entry for the device in the central_devices being deleted and this should fan out to any other sites so that the MAC entry (if it exists) in table 6 of these other sites has ‘internet accessible’,  ‘Assigned VLAN’, ‘device type’, and ‘ownership_validated’ set to null, and any entry for that MAC in table 12 on these sites should be deleted, and Table 9 on these sites is also updated so that the entry which had the MAC/user id combination has its ‘end date/time’ set to the current date/time.
+
+---
+
+# Implementation vs specification
+
+*Added 2026-12-01 from a read of the code. Nothing above this line was changed.*
+
+## Summary
+
+The implementation follows the specification's design. In particular:
+
+- an unregistered device is leased an address from the **main** pool and that address is individually DNS-hijacked and blocked; on registration the hijack and block are removed from the same address, so the address does not change (scenario 1.a, A.a.ii);
+- only devices with `internet blocked = true` are given addresses from the blocked pool, and a renewal from the wrong pool is answered with a DHCP NAK (scenarios 1.b, 2);
+- tables 6, 7, 8, 9, 10 and 11 exist as `devices`, `ip_leases`, `users`, `device_ownership`, `vlan_mappings` and `isp_routers`, with the fields the specification lists;
+- domain policy with per-user overrides decides whether a registration or an adoption needs administrator approval (tables 1, 2, 4, 5);
+- a background routine removes hijacks and blocks for expired leases about every 20 seconds and sets `internet accessible` to null for devices with no lease;
+- block, unblock, reassign, unregister, abandon, adopt and the administrator review page all exist;
+- registrations, blocks, unblocks and deregistrations are queued for the central server and retried until accepted, and are fanned out to other sites.
+
+The differences are in how some of this is achieved, a few behaviours that were decided differently, and some things that were not built. None of them changes the overall design.
+
+## Differences
+
+### Data model
+
+| Specification | Implementation |
+|---|---|
+| Tables 1 and 4 are separate per-domain tables | One table, `domain_policies`, with `allowed_vlans` and `adoptable_vlans` columns |
+| Tables 2 and 5 are separate per-user tables with "Allowable" and "Needing Approval" lists | Columns on `users`: `allowed_vlans_override` / `allowed_vlans_deny` and `adoptable_vlans_override` / `adoptable_vlans_deny`. Effective set = (domain ∪ override) − deny |
+| Table 12, a RADIUS table of MAC/VLAN pairs | **Does not exist.** FreeRADIUS queries `devices` directly and returns `COALESCE(wired_target_vlan, assigned_vlan, current_vlan)` for a registered, non-stale device. There is nothing to keep in step, so "update table 12" and "delete the entry in table 12" have no counterpart |
+| Table 6 has `internet accessible`, `internet blocked`, `Assigned VLAN`, `device type`, `ownership_validated`, first seen | All present. Also a derived `registration_status` (`pending`, `registered`, `wrong_vlan`, `blocked`), `current_vlan`, `wired_target_vlan`, `stale` (soft delete), and the tokens for the e-mail links |
+| Table 10 has a subnet size column | Subnet prefixes are stored in `settings` and `kea/config/vlan-prefix-map.txt` |
+| — | Extra tables: `registration_requests` (requests awaiting an administrator), `unregistered_leases`, `acl_rule_allocations`, `switch_ports`, `mac_port_cache`, `admins`, `central_outbound_events`, and the traffic-log tables |
+
+### DHCP and the Kea hook
+
+| Specification | Implementation |
+|---|---|
+| The hook reads table 6 to see whether the MAC is known and whether `internet blocked` is set, then picks the pool | Kea itself picks the pool from **client classes**. The portal writes a Kea host reservation for each registered device, and adds class `BLOCKED` (with a reserved blocked-pool address) when the device is blocked. The hook reads the reservation, plus `devices.assigned_vlan` to detect the wrong VLAN. If a registered device has lost its reservation, the hook re-creates it from the portal database |
+| The hook writes tables 6 and 7 and sets `internet accessible` before the DHCP ACK | The hook applies the hijack and block decisions in the callout, then updates `devices` and `ip_leases` through a background script after the ACK. It records `current_vlan`, the lease, and whether the address is hijacked; it sets `internet accessible = true` only when it has just released a device that is on its assigned VLAN |
+| The hook checks `ownership_validated` on VLANs that require a password (1.b.ii.3) | The hook does not look at `ownership_validated`. The portal creates the Kea reservation only after the password step (or administrator approval) has succeeded, so an unvalidated device has no reservation and is treated as unregistered |
+| The hook sends the ACL block asynchronously and the DNS hijack directly | Same. ACL changes from both the hook and the portal go through a per-switch queue and are applied in batches |
+| A wired device being moved has "a relatively short lease time" | There is no shorter lease for wired devices. Instead the portal sends a RADIUS CoA and bounces the switch port, and the hook ignores DHCPDISCOVERs on the wired-unregistered VLAN from a device that is registered elsewhere, so it cannot pick up an address there while waiting |
+| Urgent e-mail to the administrator when a main or blocked pool is full | **Not implemented.** A full blocked pool is logged when a block is attempted |
+
+### Enforcement
+
+| Specification | Implementation |
+|---|---|
+| The ACL block is placed "on the VLAN the device is connected to", on the HP5130 that the VLAN's ISP router is plugged into | The deny rule is written to **every ISP uplink ACL** (outbound on each ISP's uplink VLAN interface). A block is sent to the switch hosting the VLAN's ISP router; an unblock is sent to all switches. Reason, recorded in `scripts/hp5130-acl-baseline.sh`: on the 5130 an inbound deny on a user VLAN interface that also has policy-based routing is counted but not enforced, and with more than one ISP the traffic may leave by another uplink |
+| `internet accessible` must not be set to true until the hijack and the ACL block have actually been removed; removal is synchronous | The hijack is removed synchronously, but the switch change is queued, so `internet accessible` is set when removal has been **requested**. The pages and the captive-portal API report access only after checking that the lease is no longer marked hijacked and no switch rule remains allocated for the address. The guarantee the user sees is the same; the flag alone does not carry it |
+| "DNS hijack" (unspecified) | Every DNS query from a hijacked address is redirected to a second resolver, whichever server the device asked. That resolver sends only the operating systems' captive-portal probe names (and the portal's own name) to the portal and resolves everything else normally; ordinary sites are stopped by the ACL, not by false DNS answers |
+| VLAN 250 "is always hijacked/blocked" | Same, by permanent VLAN-wide ACLs and range hijack rules. In addition RADIUS binds a per-port ACL to each unregistered wired device, which also stops traffic between devices on VLAN 250 |
+| Subnet prefix change (scenario 7): individually hijack/block leases left in the old blocked range, or add temporary overrides | Not done per address. The Kea configuration, the range rules and the switch ACL baseline are regenerated from the new prefix, all current per-device blocks are re-pushed, and Kea is restarted |
+
+### Portal and user pages
+
+| Specification | Implementation |
+|---|---|
+| With no MAC address (not on the local network) the root page leads to an HTTPS login with password, captcha and MFA, then `user_home` (4.a) | User sign-in, `user_home` and adoption work **only from the site network**: the request must come from an address Kea has leased. There is no captcha and no MFA for users; sign-in is rate-limited. A device whose ownership is validated is signed in as its owner automatically. (Administrators have a separate login with mandatory TOTP.) |
+| Ownership of a device registered without a password is confirmed by an e-mail link; if it is not accepted within 5 minutes the device is **blocked** | The e-mail has **Accept** and **Reject** links and a configurable deadline (`WIFI_CONFIRM_TIMEOUT_SEC`, 20 minutes as deployed). If the deadline passes, or **Reject** is clicked, the device is **unregistered**, not blocked |
+| The password for a password-required VLAN is the user's portal password | Also accepts, for e-mail domains the organisation owns (`DOMAIN_AUTH_PROVIDERS`), the user's Microsoft 365 password, optionally with a device-code MFA step |
+| Registration: approval is decided first; the password is asked for once the device is registered | The password step comes **before** the approval request, so an administrator is only asked about a device whose owner has already proved who they are |
+| A registered device on a VLAN other than its assigned one is told to reconnect to the assigned network | Same, and the owner can also ask to be moved to the network the device is on now, which goes through the normal approval rules |
+
+### Administration
+
+| Specification | Implementation |
+|---|---|
+| Unblocking a user unblocks each of the user's devices (B.b) | Unblocking a user clears only the user's own flag. Each device is unblocked separately, and a device cannot be unblocked while its owner is blocked |
+| Unblocking a device leaves it without access if it is on a VLAN other than its assigned one | Unblocking an owned device **sets its assigned VLAN to the VLAN it is on**, so it regains access where it is |
+| The review page has Accept (for the VLAN the device is on) and Decline (optionally naming another VLAN); no block button | **Approve** takes a VLAN from a list (defaulting to the one requested); if it is not the VLAN the device is on, the user is told which network to join. **Reject** requires a reason, which is shown to the user, and marks the device blocked |
+| Users have an expiry date | Stored and shown, but not enforced: an expired user's devices keep their access |
+| — | Not in the specification: admin accounts with per-section permissions; switch-port roles; ISP routers with policy-based routing and failover; VLAN-to-VLAN visibility; DNS-over-HTTPS blocking; fixed-IP reservations; Pi-hole control; traffic logs; software update and backup pages |
+
+### Multi-site synchronisation
+
+| Specification | Implementation |
+|---|---|
+| A site that does not recognise a device **asks the central server** when the device connects | Sites do not query central for devices. Central **pushes** users and devices to sites ahead of time, and a site pulls everything flagged for it when it starts. An unknown device is simply an unregistered device. (The code for the on-demand lookup, `scripts/central_import.py`, is still in the repository but is not called.) |
+| Registrations are known at every premises the device visits | A user and their devices are replicated to **all** sites only if the user, or the user's e-mail domain policy, is flagged "sync to all sites", or the domain is one the organisation owns |
+| A site reports back to central when it has put a pushed block in place | The site answers the push request; there is no separate confirmation message |
+| A device arriving blocked at a new site is blocked from its registration reply | Same: central's reply to a registration says whether the device or its user is blocked elsewhere, and the site applies it |
+| Blocked users are synchronised | Same (`user_blocked` / `user_unblocked`). As locally, an unblocked user's devices stay blocked until unblocked individually |

@@ -1,8 +1,9 @@
 # bf-network Watchdog Daemon
 
 Docker service that monitors sibling containers, the captive-portal health
-endpoint, host disk and memory, then emails the admin via Microsoft Graph
-when anything goes wrong or recovers.
+endpoint, host disk and memory, the link to bf-central, incoming syslog and
+the HP 5130 switches, then emails the admin via Microsoft Graph when anything
+goes wrong or recovers.
 
 It starts and restarts automatically with the rest of the stack.  It talks to
 Docker via the Engine Unix-socket API — no `docker` CLI binary is needed inside
@@ -24,6 +25,10 @@ the container.
 | Disk usage (host) | `shutil.disk_usage('/hostfs')` via host `/` mount — alert when ≥ threshold |
 | Memory usage | `/proc/meminfo` — alert when used ≥ threshold |
 | Peer Pi (optional) | `GET peer_health_url` or ping — alerts if unreachable for N consecutive checks |
+| bf-central (optional) | `GET ${CENTRAL_API_URL}/health` — alerts after N consecutive failures. Skipped if `CENTRAL_API_URL` is not set |
+| Syslog freshness | Alerts if `remote-syslog.log` has not been written for `WATCHDOG_SYSLOG_STALE_SEC`, which usually means a router's NAT logger has stopped |
+| Switch reachability | TCP connect to port 22 of each switch — alerts after N consecutive failures |
+| Switch hardware | SSH `display power`, `display fan`, `display environment` on each switch — alerts on PSU or fan faults and over-temperature. Skipped if no switch hosts or SSH key |
 
 **Containers monitored by default:**
 `captive-portal-db`, `captive-portal-redis`, `captive-portal-web`, `nat-parser`,
@@ -57,7 +62,8 @@ Add any of the following to `.env` to override defaults:
 | Variable | Default | Description |
 |---|---|---|
 | `WATCHDOG_INTERVAL_SEC` | `60` | Seconds between each full check cycle |
-| `WATCHDOG_HEALTH_URL` | `http://127.0.0.1:8080/health` | Captive-portal health endpoint |
+| `WATCHDOG_HEALTH_URL` | `http://127.0.0.1:${PORTAL_FORWARD_PORT}/health` (port 8081 by default) | Captive-portal health endpoint |
+| `WATCHDOG_HEALTH_ENABLED` | `true` | Set to `false` to skip the health check |
 | `WATCHDOG_HEALTH_TIMEOUT_SEC` | `10` | HTTP timeout for health requests |
 | `WATCHDOG_HEALTH_FAIL_THRESHOLD` | `3` | Consecutive failures before sending alert |
 | `WATCHDOG_DISK_THRESHOLD_PCT` | `85` | Alert when disk used ≥ this % |
@@ -66,6 +72,16 @@ Add any of the following to `.env` to override defaults:
 | `WATCHDOG_MEM_RECOVER_PCT` | `85` | Recover when memory used ≤ this % |
 | `WATCHDOG_CONTAINERS` | (all 11 above) | Comma-separated list of containers to watch |
 | `WATCHDOG_SITE_NAME` | derived from `PORTAL_URL` | Label used in email subjects |
+| `WATCHDOG_CENTRAL_FAIL_THRESHOLD` | `3` | Consecutive bf-central failures before alerting |
+| `WATCHDOG_CENTRAL_TIMEOUT_SEC` | `10` | HTTP timeout for the bf-central check |
+| `WATCHDOG_SYSLOG_STALE_SEC` | `600` | Seconds without new syslog lines before alerting (fixed at 600 in `docker-compose.yml`) |
+| `SWITCH_RPS_HOSTS` | empty | Space-separated switch IPs that have a redundant power supply fitted; passed to the watchdog as `WATCHDOG_SWITCH_RPS_HOSTS` |
+
+The switch checks use `SWITCH_HOSTS`, `SWITCH_USER` and `SWITCH_KEY_PATH` from
+`.env`. Which switches have a redundant power supply can also be set on the
+admin **Switch health** page, which writes `watchdog/switch_rps.json`; that
+file takes precedence over `SWITCH_RPS_HOSTS`. An absent or faulty second PSU
+is reported only for switches marked as having one.
 
 ### Peer node monitoring (Phase 2)
 
@@ -78,14 +94,16 @@ WATCHDOG_PEER_FAIL_THRESHOLD=3
 WATCHDOG_PEER_REBOOT_ENABLED=false   # set true to SSH-reboot the peer
 ```
 
-The SSH key used is `/home/admin/.ssh/id_rsa` (mounted as `/keys/id_rsa`).
+The SSH key used is `SWITCH_KEY_PATH` (default `/keys/id_rsa`); the host's
+`.ssh` directory is mounted at `/keys`.
 
 ---
 
 ## Alert debouncing
 
 - **Containers:** one email on failure, one on recovery; tracks restart count
-- **Health / Peer:** emails only after N consecutive failures
+- **Health / Peer / bf-central / Switch reachability:** emails only after N consecutive failures
+- **Switch hardware:** one email per switch when a fault appears, one when it clears
 - **Disk / Memory:** emails on threshold crossing; won't re-alert until recovered
 - **State** persisted to `watchdog/state.json` — survives watchdog restarts
 
@@ -93,7 +111,7 @@ The SSH key used is `/home/admin/.ssh/id_rsa` (mounted as `/keys/id_rsa`).
 
 ## /health endpoint
 
-`app.py` was updated so `/health` now returns thread liveness:
+The portal's `/health` returns the database state and thread liveness:
 
 ```json
 {
@@ -107,4 +125,7 @@ The SSH key used is `/home/admin/.ssh/id_rsa` (mounted as `/keys/id_rsa`).
 }
 ```
 
-Returns HTTP 500 if DB fails or any tracked thread is dead.
+Returns HTTP 500 if the database check fails or a tracked thread has stopped
+reporting. A thread shown as `unknown` has not reported yet (for example
+`central-outbound` on a site with no bf-central) and does not count as a
+failure.

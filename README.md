@@ -1,210 +1,101 @@
-# Blackfriars Network - Captive Portal System
+# bf-network
 
-## Current Implementation: DNS Hijacking (November 2025)
+Network access control for a site: every device gets an address, but only a
+device that is registered to a user, on the network it was assigned to, and
+not blocked, gets internet access. Runs on one server per site (Docker
+Compose) alongside HP 5130 switches and UniFi access points, with optional
+synchronisation between sites through bf-central.
 
-This system uses **DNS hijacking** for WiFi registration and **RADIUS CoA** for wired registration.
+## How it works, in short
 
-## Quick Overview
+**Wi-Fi**
 
-### WiFi Registration (DNS Hijacking)
 ```
-Unregistered Device → Gets IP from single pool
-  → Kea hook hijacks DNS (all domains → captive portal)
-  → User registers
-  → Portal removes hijack
-  → Instant internet access
-```
-
-### Wired Registration (RADIUS CoA)
-```
-Unregistered Device → RADIUS assigns VLAN 99
-  → User registers  
-  → Portal sends CoA
-  → Switch moves to correct VLAN
-  → Full access
+Device joins an SSID
+  -> Kea leases it a normal address and, because it is not registered,
+     hijacks its DNS and blocks its address on the switch
+  -> the device's captive-portal check lands on the registration page
+  -> the user registers (some networks also need a password or an
+     administrator's approval)
+  -> the hijack and the block are removed from the address it already has
+  -> internet access, with no new lease and no change of address
 ```
 
-## Key Features
+**Wired**
 
-✅ **Instant activation** - WiFi devices get internet immediately after registration (no DHCP renewal)
-✅ **Simple configuration** - Single IP pool per VLAN, no client classes or subnet switching
-✅ **Automatic enforcement** - Kea hook handles hijacking, portal handles unhijacking
-✅ **Works everywhere** - DNS hijacking effective for all devices and websites
-✅ **Persistent across reboots** - IP alias and iptables rules survive restarts
+```
+Device is plugged in
+  -> the switch asks FreeRADIUS; an unknown device is put on the
+     wired-unregistered VLAN, where only the portal is reachable
+  -> the user registers and chooses a network
+  -> the portal sends a RADIUS CoA to the switch and bounces the port
+  -> the device re-authenticates onto its assigned VLAN
+```
+
+**Blocking.** An administrator can block a device or a user. The block takes
+effect at once on the device's current address, and from its next lease the
+device is given an address from a separate blocked pool that is permanently
+denied.
 
 ## Documentation
 
-### Current System (DNS Hijacking)
-- **[DNS_HIJACK_IMPLEMENTATION.md](DNS_HIJACK_IMPLEMENTATION.md)** - Complete implementation guide ⭐
-- **[SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md)** - Architecture overview
-- **[DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md)** - Deployment procedures
-- **[SECURITY_CHECKLIST.md](SECURITY_CHECKLIST.md)** - Security configuration
-- **[QUICK_REFERENCE.md](QUICK_REFERENCE.md)** - Common commands
+| Document | What it covers |
+|---|---|
+| [SYSTEM_OVERVIEW.md](SYSTEM_OVERVIEW.md) | Architecture: services, network layout, DHCP pools, the Kea hook, enforcement, registration flows, background jobs, multi-site sync |
+| [CODEBASE.md](CODEBASE.md) | Code layout, data model, state rules and business logic, with pointers into the code |
+| [BLOCKED_POOL_IMPLEMENTATION.md](BLOCKED_POOL_IMPLEMENTATION.md) | IP pools, per-device blocks, switch ACLs, block and unblock in detail |
+| [BLOCK_QUICK_REFERENCE.md](BLOCK_QUICK_REFERENCE.md) | One-page summary of device states and ACL rule numbers |
+| [DNS_HIJACK_IMPLEMENTATION.md](DNS_HIJACK_IMPLEMENTATION.md) | The two DNS resolvers, hijack rules, the pre-auth relay |
+| [QUICK_REFERENCE.md](QUICK_REFERENCE.md) | Day-to-day commands and first checks when something is wrong |
+| [captive-portal/README.md](captive-portal/README.md) | The portal application: user pages, admin area, permissions, configuration |
+| [freeradius/COA_SETUP.md](freeradius/COA_SETUP.md) | Wired MAC authentication and Change-of-Authorization |
+| [freeradius/README_ENV.md](freeradius/README_ENV.md) | How the FreeRADIUS container is configured from `.env` |
+| [captive-portal/MICROSOFT_GRAPH_SETUP.md](captive-portal/MICROSOFT_GRAPH_SETUP.md) | Setting up e-mail through Microsoft Graph |
+| [captive-portal/NAT_LOGGING_README.md](captive-portal/NAT_LOGGING_README.md) | NAT session logging from the ISP routers |
+| [captive-portal/commit-migrations/README.md](captive-portal/commit-migrations/README.md) | Per-commit migration manifests used by the admin Firmware page |
+| [watchdog/README.md](watchdog/README.md) | Monitoring and alert e-mails |
+| [docs/RECOVERY.md](docs/RECOVERY.md) | Backups, disaster recovery, and starting a new site from an existing one |
+| [npm/RESTORE.md](npm/RESTORE.md) | Nginx Proxy Manager data that is not in git |
+| [SECURITY_CHECKLIST.md](SECURITY_CHECKLIST.md) | What must never be committed, and what to rotate if it is |
+| [SYSTEM_SPEC.md](SYSTEM_SPEC.md) | The original specification, with a list of where the implementation differs |
+| [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) | Short orientation notes for working on the code |
 
-### Component-Specific Docs
-- **[captive-portal/README.md](captive-portal/README.md)** - Portal application details
-- **[freeradius/COA_SETUP.md](freeradius/COA_SETUP.md)** - RADIUS CoA configuration
-- **[HP5130_WALLED_GARDEN.md](HP5130_WALLED_GARDEN.md)** - Switch ACL configuration
+Documents for earlier designs (three- and four-pool DHCP, range-based switch
+ACLs, the first stand-alone portal and its manual deployment) are in
+[docs/archived/](docs/archived/). They do not describe the current system.
 
-### Archived Documentation
-Old implementations (multi-pool DHCP, client classes, subnet switching) are in `docs/archived/`.
+## Repository layout
 
-## Architecture Components
+| Path | Contents |
+|---|---|
+| `docker-compose.yml` | The whole site stack |
+| `captive-portal/app/` | Flask application: `blueprints/` (routes), `core/` (logic), `models.py`, `templates/` |
+| `captive-portal/commit-migrations/` | Migration manifests and scripts |
+| `captive-portal/nat-parser/`, `captive-portal/dns-parser/` | Traffic log parsers |
+| `kea/`, `kea-hooks/dynamic_subnet/` | Kea image and the DHCP hook source |
+| `scripts/` | Kea config generator, DNS hijack, switch ACL and port scripts, router NAT loggers |
+| `freeradius/` | FreeRADIUS configuration templates |
+| `dnsmasq/` | Captive DNS resolver |
+| `watchdog/`, `backup/`, `mdns/` | Monitoring, backups, mDNS reflector |
+| `installer/` | Site installer and recovery tool |
+| `tests/` | Unit tests (`python3 -m unittest discover -s tests`) |
 
-### 1. Dual DNSmasq (`dnsmasq/`)
-- **Normal DNS** (192.168.99.4): Resolves domains normally
-- **Hijacking DNS** (192.168.99.5): Returns portal IP for ALL domains
+## Installing and running
 
-### 2. Kea DHCP with Custom Hook (`kea/`)
-- Single pool per VLAN (.6-.254)
-- Custom hook: `dhcp_dns_hijack.so`
-- Automatically hijacks/unhijacks DNS based on reservations
+A site is installed with `installer/installer.sh`, which configures the
+switches over a serial cable and then the server, and can be stopped and
+resumed. Run `sudo ./installer/installer.sh --help` for its options, including
+adding a switch, disaster recovery, and preparing a new site from an existing
+one.
 
-### 3. Captive Portal (`captive-portal/`)
-- Flask web application
-- PostgreSQL database
-- Email notifications
-- DNS hijacking integration
+All configuration is in `.env` at the repository root, which the installer
+writes. It is not in git; see [SECURITY_CHECKLIST.md](SECURITY_CHECKLIST.md).
 
-### 4. RADIUS Server (`freeradius/`)
-- MAC authentication for wired ports
-- CoA (Change-of-Authorization) for VLAN changes
+Once installed:
 
-### 5. DNS Hijacking Scripts (`scripts/`)
-- `dns-hijack.sh` - Manage iptables rules
-- `setup-ip-alias.sh` - Create 192.168.99.5 IP
-
-## VLAN Structure
-
-| User Type | VLAN | Subnet | Registration |
-|-----------|------|--------|--------------|
-| Friars | 10 | 192.168.10.0/24 | Pre-authorized |
-| Staff | 20 | 192.168.20.0/24 | Pre-authorized |
-| Students | 30 | 192.168.30.0/24 | Auto-approve |
-| Guests | 40 | 192.168.40.0/24 | Auto-approve |
-| Contractors | 50 | 192.168.50.0/24 | Admin approval |
-| Volunteers | 60 | 192.168.60.0/24 | Auto-approve |
-| IoT | 70 | 192.168.70.0/24 | Manual config |
-| Restricted | 90 | 192.168.90.0/24 | Blocked users |
-| Unregistered | 99 | 192.168.99.0/24 | Wired onboarding |
-
-## Quick Commands
-
-### Check DNS
 ```bash
-# Normal DNS - should resolve correctly
-dig @192.168.99.4 google.com +short
-
-# Hijacked DNS - should return portal IP
-dig @192.168.99.5 google.com +short
+docker compose up -d
+docker compose ps
 ```
 
-### Manage DNS Hijacking
-```bash
-# Hijack specific IP
-sudo /home/admin/bf-network/scripts/dns-hijack.sh hijack 192.168.10.100
-
-# Unhijack specific IP
-sudo /home/admin/bf-network/scripts/dns-hijack.sh unhijack 192.168.10.100
-
-# View all hijacked IPs
-sudo iptables -t nat -L PREROUTING -n -v | grep 192.168.99.5
-```
-
-### Service Status
-```bash
-# Check all services
-docker ps --format "table {{.Names}}\t{{.Status}}"
-
-# Check Kea logs
-docker logs kea --tail 50 | grep "DNS Hijack"
-
-# Check DNSmasq
-docker logs dnsmasq-normal --tail 20
-docker logs dnsmasq-hijack --tail 20
-
-# Check captive portal
-docker logs captive-portal-web --tail 50
-```
-
-### Restart Services
-```bash
-# Restart Kea
-docker restart kea
-
-# Restart DNSmasq
-cd /home/admin/bf-network/dnsmasq && docker compose restart
-
-# Restart portal
-cd /home/admin/bf-network/captive-portal && docker compose restart web
-```
-
-## Testing
-
-### Test Unregistered Device
-1. Connect device to WiFi
-2. Device gets IP from .6-.254 range
-3. Try visiting any website → redirects to captive portal
-4. Register via portal
-5. Internet works immediately (no reconnection needed)
-
-### Test Wired Device
-1. Connect to wired port (e.g., port 19, 21)
-2. Device gets IP on VLAN 99
-3. Register via portal
-4. Device moves to correct VLAN (CoA)
-5. Full access granted
-
-## Troubleshooting
-
-### DNS not hijacking
-```bash
-# Check IP alias exists
-ip addr show eth0.99 | grep 192.168.99.5
-
-# Check DNSmasq hijack running
-docker ps | grep dnsmasq-hijack
-
-# Test hijack DNS directly
-dig @192.168.99.5 example.com +short
-```
-
-### Device not getting internet after registration
-```bash
-# Check if unhijack was called
-docker logs captive-portal-web | grep unhijack
-
-# Check iptables rules
-sudo iptables -t nat -L PREROUTING -n -v
-
-# Manually unhijack
-sudo /home/admin/bf-network/scripts/dns-hijack.sh unhijack <device_ip>
-```
-
-### Kea hook not working
-```bash
-# Check hook loaded
-docker logs kea | grep "DNS Hijack Hook: Loaded"
-
-# Check hook detecting devices
-docker logs kea | grep "DNS Hijack Hook:"
-
-# Verify hook file exists
-docker exec kea ls -lh /usr/local/lib/kea/hooks/dhcp_dns_hijack.so
-```
-
-## Getting Help
-
-1. Check **[DNS_HIJACK_IMPLEMENTATION.md](DNS_HIJACK_IMPLEMENTATION.md)** for detailed troubleshooting
-2. Review logs: `docker logs <container_name>`
-3. Check iptables: `sudo iptables -t nat -L PREROUTING -n -v`
-4. Verify DNS: `dig @192.168.99.4` and `dig @192.168.99.5`
-
-## Project History
-
-- **November 2025**: Switched to DNS hijacking approach (current)
-- **November 2025**: Attempted multi-pool DHCP with NAK packets (deprecated)
-- **November 2025**: Client classes approach (deprecated)
-- **November 2025**: Initial captive portal with wired CoA (still used for wired)
-
-See `docs/archived/` for old implementation documentation.
+Common commands are in [QUICK_REFERENCE.md](QUICK_REFERENCE.md).

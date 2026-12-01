@@ -59,6 +59,10 @@ def switch_poe_supported(switch_host: str | None = None) -> bool:
     return False
 
 
+# 'undo port-security enable' is a system-view command. Comware runs it there
+# and leaves the session in system view, so a caller must re-enter the
+# interface after this block before sending more interface commands or the
+# closing quit/quit (a quit too many logs out before 'save force').
 COMMON_PORT_UNDO_COMMANDS = [
     ' undo description',
     ' undo ip verify source',

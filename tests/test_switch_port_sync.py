@@ -1,0 +1,214 @@
+"""Run: python -m unittest discover -s tests -p 'test_switch_port_sync.py' -v
+No Flask, database, or switch required for these focused unit tests.
+"""
+import ast
+import os
+import re
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest import TestCase, main
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / 'captive-portal/app'
+SWITCH_PORTS = APP / 'blueprints/admin/switch_ports.py'
+ISP_ROUTERS = APP / 'blueprints/admin/isp_routers.py'
+CORE_SWITCH = APP / 'core/switch.py'
+
+
+def load_names(filename, names, bindings):
+    """Exec the named top-level functions / assignments of a module into bindings."""
+    wanted = []
+    for node in ast.parse(filename.read_text(encoding='utf-8')).body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            node.decorator_list = []
+            wanted.append(node)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in names for t in node.targets):
+            wanted.append(node)
+    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
+    exec(compile(module, str(filename), 'exec'), bindings)
+    return bindings
+
+
+def switch_ports_bindings():
+    core = load_names(CORE_SWITCH, {'COMMON_PORT_UNDO_COMMANDS', 'expand_switch_iface_name'}, {})
+    bindings = {
+        'os': os, 're': re,
+        'get_management_vlan_id': lambda: 99,
+        'get_wired_vlan_id': lambda: 250,
+        'switch_poe_supported': lambda host=None: False,
+        'common_port_undo_commands': lambda host=None: list(core['COMMON_PORT_UNDO_COMMANDS']),
+        'expand_switch_iface_name': core['expand_switch_iface_name'],
+        'COMMON_PORT_UNDO_COMMANDS': core['COMMON_PORT_UNDO_COMMANDS'],
+        'port_roles_for_ui': lambda: {'unknown': 'Unclassified'},
+    }
+    load_names(SWITCH_PORTS, {
+        'LEGACY_MIGRATION_WIRED', '_PHYSICAL_IFACE_RE',
+        'wired_vlan_role_key', 'parse_wired_vlan_role', 'wired_vlan_description',
+        '_parse_interface_configs', '_vlan_set', 'classify_port_config',
+        '_build_port_config', '_interface_block',
+        '_canonical_description', '_config_saved', '_push_outcome',
+    }, bindings)
+    return bindings, core
+
+
+def stub_modules(core):
+    """Modules _build_port_config imports at call time."""
+    routers = [SimpleNamespace(vlan_id=2), SimpleNamespace(vlan_id=3)]
+    isp_router = SimpleNamespace(query=SimpleNamespace(
+        order_by=lambda *a: SimpleNamespace(all=lambda: routers)), vlan_id=None)
+    models = ModuleType('models')
+    models.ISPRouter = isp_router
+    core_switch = ModuleType('core.switch')
+    core_switch.COMMON_PORT_UNDO_COMMANDS = core['COMMON_PORT_UNDO_COMMANDS']
+    core_switch.expand_switch_iface_name = core['expand_switch_iface_name']
+    return patch.dict(sys.modules, {
+        'models': models, 'core': ModuleType('core'), 'core.switch': core_switch})
+
+
+def run_session(commands):
+    """Minimal Comware view model: [(view the command ran in, command)].
+
+    Matches what the switches do: a system-view command typed in interface
+    view ('undo port-security enable') runs and leaves the session in system
+    view, and 'quit' in user view logs out so nothing after it runs.
+    """
+    view, ran = 'user', []
+    for raw in commands.splitlines():
+        cmd = raw.strip()
+        if view == 'closed':
+            break
+        ran.append((view, cmd))
+        if view == 'user':
+            if cmd == 'system-view':
+                view = 'system'
+            elif cmd == 'quit':
+                view = 'closed'
+        elif cmd == 'quit':
+            view = 'user' if view == 'system' else 'system'
+        elif cmd.startswith('interface '):
+            view = 'interface'
+        elif cmd.startswith('vlan '):
+            view = 'vlan'
+        elif cmd == 'undo port-security enable':
+            view = 'system'
+    return ran
+
+
+AP = ['description Uplink to UniFi AP', 'port link-type hybrid',
+      'port hybrid vlan 2 to 3 11 21 31 41 51 tagged', 'port hybrid vlan 1 99 untagged',
+      'port hybrid pvid vlan 99', 'stp edged-port']
+WIRED = ['port link-type hybrid', 'port hybrid vlan 1 3 11 21 31 41 51 99 250 untagged',
+         'port hybrid pvid vlan 250', 'mac-vlan enable', 'mac-authentication',
+         'mac-authentication max-user 16', 'mac-authentication guest-vlan 250']
+
+
+class ClassifyPortConfigTests(TestCase):
+    def setUp(self):
+        self.b, _ = switch_ports_bindings()
+        self.classify = self.b['classify_port_config']
+
+    def test_roles_follow_the_interface_config(self):
+        cases = [
+            ([], '', 'unknown'),
+            (['description wired port'], 'wired port', 'unknown'),
+            (['port access vlan 3'], 'Migration wired VLAN 3', 'wired_vlan_3'),
+            (AP, 'Uplink to UniFi AP', 'ap'),
+            (['port link-type hybrid', 'port hybrid vlan 11 21 tagged',
+              'port hybrid vlan 99 250 untagged', 'port hybrid pvid vlan 2'], '', 'migration_ap'),
+            (WIRED, 'wired port', 'wired'),
+            (WIRED[:5] + ['mac-authentication max-user 256'], '', 'cheapap'),
+            (['port link-type hybrid', 'port hybrid vlan 21 untagged', 'port hybrid pvid vlan 21',
+              'ip source binding ip-address 10.7.21.9 mac-address aabb-ccdd-eeff'], '', 'fixed_ip'),
+            (['port link-type trunk', 'port trunk permit vlan 1 to 3 11 21 31 41 51 99 250 1028',
+              'port trunk pvid vlan 1028'], 'TRUNK-TO-PI-Kea', 'pi'),
+            (['port link-type trunk', 'port trunk permit vlan 1 to 3 11 21 31 41 51 99 250',
+              'port trunk pvid vlan 2'], 'Inter-switch link', 'inter_switch'),
+            (['port link-type trunk', 'port trunk permit vlan 1 to 3 11 21 31 41 51 99 250',
+              'port trunk pvid vlan 2'], 'TRUNK-TO-PI-Kea', 'pi'),
+            # An ISP uplink whose description says nothing useful.
+            (['port link-type trunk', 'undo port trunk permit vlan 1', 'port trunk permit vlan 2',
+              'port trunk pvid vlan 2'], 'UPLINK-TO-O2', 'uplink_udm'),
+        ]
+        for lines, description, role in cases:
+            with self.subTest(role=role, lines=lines):
+                self.assertEqual(self.classify(lines, description), role)
+
+    def test_truncated_output_never_yields_a_half_read_port(self):
+        output = (
+            '<Cam-01>display current-configuration interface\r\n'
+            '#\r\ninterface Vlan-interface99\r\n ip address 10.7.99.31 255.255.255.0\r\n'
+            '#\r\ninterface GigabitEthernet1/0/1\r\n#\r\n'
+            'interface GigabitEthernet1/0/2\r\n port access vlan 3\r\n#\r\n'
+            'interface Ten-GigabitEthernet1/0/49\r\n port link-type hybrid\r\n'
+        )
+        self.assertEqual(self.b['_parse_interface_configs'](output), {
+            'GigabitEthernet1/0/1': [],
+            'GigabitEthernet1/0/2': ['port access vlan 3'],
+        })
+
+
+class PushReachesSaveTests(TestCase):
+    def setUp(self):
+        self.b, self.core = switch_ports_bindings()
+
+    def assert_saved_from_user_view(self, commands):
+        ran = run_session(commands)
+        self.assertIn(('user', 'save force'), ran)
+        misplaced = [cmd for view, cmd in ran
+                     if view == 'user' and cmd not in ('system-view', 'save force')]
+        self.assertEqual(misplaced, [])
+
+    def test_unclassified_port_is_saved(self):
+        with stub_modules(self.core):
+            for description in ('', 'Printer'):
+                with self.subTest(description=description):
+                    self.assert_saved_from_user_view(
+                        self.b['_build_port_config']('GE1/0/5', 'unknown', description))
+
+    def test_batch_survives_an_unclassified_port(self):
+        with stub_modules(self.core):
+            blocks = [self.b['_interface_block'](port, role, '')
+                      for port, role in (('GE1/0/5', 'unknown'), ('GE1/0/6', 'wired_vlan_3'))]
+        commands = '\n'.join(['system-view', *blocks, 'quit', 'save force'])
+        self.assert_saved_from_user_view(commands)
+        self.assertIn(('interface', 'port access vlan 3'), run_session(commands))
+
+    def test_isp_port_reset_does_not_log_out(self):
+        isp = load_names(ISP_ROUTERS, {'_build_reset_port_config', '_combine_switch_cmds'}, {
+            'expand_switch_iface_name': self.core['expand_switch_iface_name'],
+            'COMMON_PORT_UNDO_COMMANDS': self.core['COMMON_PORT_UNDO_COMMANDS'],
+        })
+        commands = isp['_combine_switch_cmds'](
+            isp['_build_reset_port_config']('GE1/0/47'),
+            'system-view\ninterface GigabitEthernet1/0/48\n port link-type trunk\nquit\nquit\nsave force',
+        )
+        self.assert_saved_from_user_view(commands)
+        self.assertIn(('interface', 'port link-type trunk'), run_session(commands))
+
+
+class PushOutcomeTests(TestCase):
+    SAVED = 'Validating file. Please wait...\nSaved the current configuration to mainboard device successfully.'
+
+    def setUp(self):
+        self.outcome = switch_ports_bindings()[0]['_push_outcome']
+
+    def test_applied_role_is_recorded(self):
+        self.assertEqual(
+            self.outcome('sw', 'wired_vlan_3', '', self.SAVED, ('wired_vlan_3', 'Migration wired VLAN 3')),
+            ('wired_vlan_3', 'Migration wired VLAN 3', None))
+
+    def test_db_follows_the_switch_when_the_role_was_not_applied(self):
+        role, description, error = self.outcome('sw', 'wired', '', self.SAVED, ('unknown', ''))
+        self.assertEqual((role, description), ('unknown', ''))
+        self.assertIn('did not apply', error)
+
+    def test_unsaved_or_unreadable_push_is_an_error(self):
+        self.assertIn('save force', self.outcome('sw', 'unknown', '', 'no confirmation', ('unknown', ''))[2])
+        self.assertEqual(self.outcome('sw', 'wired', '', None, None)[:2], (None, None))
+
+
+if __name__ == '__main__':
+    main()

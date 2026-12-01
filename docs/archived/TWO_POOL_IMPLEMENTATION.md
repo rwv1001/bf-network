@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> The files it names (`dhcp4-two-pool-blocked.json`, `switch_acl_manager.py`, `acl-cleanup-hook.sh`) no longer exist, and unblocking no longer sends a device back through registration. The current main-pool / blocked-pool behaviour is in [BLOCKED_POOL_IMPLEMENTATION.md](../../BLOCKED_POOL_IMPLEMENTATION.md).
+
 # Two-Pool Blocked Implementation
 
 ## Summary

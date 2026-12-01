@@ -25,6 +25,13 @@ To get existing hosts/certs/users back, restore:
 - npm/letsencrypt/ (certs)
 - any NPM env file used for credentials
 
+Both directories, and the host's acme.sh state, are included in the nightly
+encrypted backup bundle, and `installer/installer.sh --restore-site` puts them
+back. See [docs/RECOVERY.md](../docs/RECOVERY.md).
+
+On a normal start the `npm-setup` service (`npm/setup.py`) waits for NPM to be
+healthy and then configures it; it runs once and exits.
+
 ## Optional: helper script
 
 Run `scripts/npm-setup.sh` to create directories and restart NPM.

@@ -17,15 +17,17 @@
 ## 🔒 Protected Sensitive Data
 
 ### Credentials & Secrets
-- ✅ `captive-portal/.env` - Microsoft Graph API credentials
-- ✅ `freeradius/.env` - RADIUS shared secret
-- ✅ `freeradius/raddb/clients.conf` - NAS client secrets
-- ✅ `npm/data/keys.json` - NPM encryption keys
+- ✅ `.env` (repository root) - every secret the stack uses; the one file `docker-compose.yml` reads
+- ✅ `kea/config/dhcp4.json` - generated at container start; contains the database password
+- ✅ `freeradius/raddb/clients.conf` - NAS client secrets (the running copy is generated inside the container)
+- ✅ `npm/data/` (including `keys.json`) and `npm/letsencrypt/` - NPM database, keys and certificates
+- ✅ `backups/` - encrypted backup bundles
+- ✅ `shared/`, `scripts/scriptdata/hp5130-policy.json`, `scripts/scriptdata/hp5130-current-config.json` - runtime state, switch policy and switch config snapshots
 
 ### Passwords & Keys
 - ✅ Database passwords (in .env files)
 - ✅ Flask SECRET_KEY (in .env files)
-- ✅ RADIUS secrets (sUp3rSecr3t)
+- ✅ RADIUS secrets
 - ✅ Microsoft Graph Client Secret
 
 ### Personal Information
@@ -47,8 +49,10 @@
 
 ### Public Configuration
 - ✅ `docker-compose.yml` - Uses environment variables, no hardcoded secrets
-- ✅ `dhcp4.json` - Network configuration (no secrets)
 - ✅ Documentation files (*.md)
+
+### Tracked files to review before publishing
+- ⚠️ `tftp-inbox/5130-startup*.cfg` and `installer/HP5130-1.cfg` - switch configurations. They contain keys and password hashes in the switch's `cipher`/`hash` form, plus the site's addressing. Treat them as sensitive: replace the values with placeholders, or stop tracking the files.
 
 ## 🚨 BEFORE PUSHING TO GITHUB
 
@@ -67,17 +71,20 @@ If any secrets were previously committed, you MUST either:
 
 ### 2. Double-Check Current Status
 ```bash
-cd /home/admin/bf-network
+# From the repository root
 
 # Verify .gitignore is working
-git check-ignore -v captive-portal/.env freeradius/.env
+git check-ignore -v .env kea/config/dhcp4.json freeradius/raddb/clients.conf npm/data
 
 # Check what will be committed
 git status
 
-# Verify no secrets in tracked files
-git grep -i "sUp3rSecr3t" -- '*.conf' '*.yml' '*.py'
-git grep -i "YK~8Q~" -- '*.py' '*.yml' '*.md'
+# Verify no secrets in tracked files: search for the first few characters of
+# each real secret (RADIUS secret, Graph client secret, database password)
+git grep -n "<start of a real secret>"
+
+# Switch credentials in tracked configuration files
+git grep -n -E "cipher|password hash" -- '*.cfg'
 ```
 
 ### 3. Update .env.example Files
@@ -90,24 +97,19 @@ GRAPH_CLIENT_SECRET=your_client_secret_here
 RADIUS_SECRET=your_radius_secret_here
 ```
 
-### 4. Create README Warning
-Add to main README.md:
-```markdown
-## ⚠️ Security Warning
-
-This repository does NOT contain sensitive credentials. You must:
-
-1. Copy `.env.example` to `.env` in each directory
-2. Fill in your actual credentials
-3. NEVER commit `.env` files or `clients.conf`
-```
+### 4. Where credentials come from
+The repository contains no credentials. `installer/installer.sh` asks for or
+generates them and writes the single `.env` at the repository root (mode 600).
+The installer's own saved answers are in an encrypted state file outside the
+repository (`/var/lib/bf-network-installer/state.gpg` by default). Never
+commit `.env`, `clients.conf` or `kea/config/dhcp4.json`.
 
 ## 📋 What's Safe to Commit
 
 ### Code & Scripts
 - ✅ Python scripts (app.py, models.py, etc.)
 - ✅ Shell scripts (without embedded credentials)
-- ✅ Configuration scripts (configure-hp5130-acls.py)
+- ✅ Switch scripts (`scripts/hp5130-*.sh`); they read addresses and key paths from the environment
 
 ### Documentation
 - ✅ All Markdown files (*.md)
@@ -120,8 +122,8 @@ This repository does NOT contain sensitive credentials. You must:
 - ✅ .template files
 
 ### Network Configuration
-- ✅ Kea DHCP configuration (dhcp4.json - no host reservations)
-- ✅ FreeRADIUS module configs (except clients.conf)
+- ✅ Kea config generator (`scripts/generate-kea-config.py`); the generated `dhcp4.json` is not committed
+- ✅ FreeRADIUS templates and module configs (except clients.conf)
 
 ## 🔐 Rotation Required After Push
 
@@ -134,9 +136,9 @@ If you accidentally pushed secrets, IMMEDIATELY rotate:
 
 2. **RADIUS Secrets**
    - Generate new secret: `openssl rand -base64 32`
-   - Update in UniFi AP configuration
-   - Update in HP5130 switch
-   - Update `clients.conf` and `.env` files
+   - Update on each HP5130 switch (RADIUS scheme and dynamic-author client)
+   - Update `RADIUS_SECRET` in `.env`, then `docker compose up -d freeradius web`
+   - See [freeradius/README_ENV.md](freeradius/README_ENV.md)
 
 3. **Database Passwords**
    - Change PostgreSQL password
@@ -150,23 +152,27 @@ If you accidentally pushed secrets, IMMEDIATELY rotate:
 
 ## 📝 Current Secrets Inventory
 
-### In captive-portal/.env (NOT in git)
-- DB_PASSWORD
-- SECRET_KEY
-- GRAPH_TENANT_ID (sensitive)
-- GRAPH_CLIENT_ID (sensitive)
-- GRAPH_CLIENT_SECRET (CRITICAL)
-- RADIUS_SECRET
+### In `.env` at the repository root (NOT in git)
+- `DB_PASSWORD`
+- `SECRET_KEY`
+- `PORTAL_ADMIN_PASSWORD`
+- `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID` (sensitive), `GRAPH_CLIENT_SECRET` (CRITICAL)
+- `RADIUS_SECRET`
+- `CENTRAL_API_KEY`, `CENTRAL_PUSH_SECRET`
+- `PIHOLE_WEBPASSWORD`, `NPM_ADMIN_PASSWORD`
 
-### In freeradius/.env (NOT in git)
-- RADIUS_SECRET
+### On the server, outside the repository
+- Switch SSH private key and the tunnel VPS key (the host user's `~/.ssh`, mounted read-only into containers as `/keys`)
+- Installer state (`/var/lib/bf-network-installer/state.gpg`, encrypted)
+- `/root/.bunny_api_key` - the DNS API key acme.sh uses to issue certificates
 
-### In freeradius/raddb/clients.conf (NOT in git)
-- secret = sUp3rSecr3t (for APs and switch)
-- coa_secret = testing123 (for captive portal)
+### Never on any server
+- The backup recovery private key (`bf-recovery-private.asc`); see [docs/RECOVERY.md](docs/RECOVERY.md)
 
-### In npm/data/keys.json (NOT in git)
-- NPM encryption keys
+### Generated at run time (NOT in git)
+- `kea/config/dhcp4.json` - contains `DB_PASSWORD`
+- `/etc/freeradius/clients.conf` inside the `freeradius` container - contains `RADIUS_SECRET`
+- `npm/data/keys.json` - NPM encryption keys
 
 ## ✅ Safe to Push Checklist
 
@@ -200,5 +206,4 @@ If credentials are exposed:
 
 ---
 
-**Last Updated**: 2025-11-17
-**Status**: ✅ Repository secured, ready for push after verification
+**Last Updated**: 2026-12-01

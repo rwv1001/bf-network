@@ -1,452 +1,184 @@
-# Captive Portal for Network Access Control
+# Captive portal application
 
-A comprehensive captive portal solution for network device registration with RADIUS integration, VLAN assignment, and email verification.
+The Flask application behind the captive portal, the user pages and the admin
+area. It is the `web` service in the top-level
+[docker-compose.yml](../docker-compose.yml) (container `captive-portal-web`).
+For how it fits with DHCP, DNS and the switches see
+[SYSTEM_OVERVIEW.md](../SYSTEM_OVERVIEW.md); for the data model and rules see
+[CODEBASE.md](../CODEBASE.md).
 
-## Features
+## Layout
 
-- **User Registration Portal**: Simple web interface for users to register devices
-- **Pre-Authorization**: Network administrators can pre-register users with access levels and dates
-- **Email Verification**: Optional email verification before granting full access
-- **Admin Dashboard**: Web-based admin panel for user and device management
-- **RADIUS CoA Integration**: Automatic VLAN assignment via RADIUS Change-of-Authorization
-- **Multiple Access Levels**: Support for different user statuses (staff, students, guests, etc.)
-- **Request Approval Workflow**: Admin can approve requests from unknown users
-- **Containerized**: Everything runs in Docker containers
+| Path | Contents |
+|---|---|
+| `app/app.py` | Application factory: configuration, blueprints, `/health`, `/api/v1/push`, start-up of background threads |
+| `app/blueprints/portal.py` | Public and user-facing routes |
+| `app/blueprints/admin/` | Admin area, one blueprint per section, all under `/admin` |
+| `app/core/` | Shared logic: `network.py` (DNS hijack, switch ACL, block/unblock), `device_utils.py`, `registration_outcome.py`, `vlan_utils.py`, `user_utils.py`, `mac_utils.py`, `switch.py`, `sweepers.py`, `hp5130_policy.py`, `ap_ingress_acl.py`, `auth.py` |
+| `app/models.py` | SQLAlchemy models |
+| `app/kea_integration.py` | Kea control-socket client: reservations, leases |
+| `app/radius_coa.py` | RADIUS Change-of-Authorization and Disconnect to the switches |
+| `app/central_client.py` | bf-central synchronisation |
+| `app/domain_auth.py` | Password and device-code sign-in against Microsoft Entra for owned e-mail domains |
+| `app/email_service.py` | E-mail through Microsoft Graph |
+| `app/templates/`, `app/static/` | Pages and assets |
+| `init-db.sql` | Schema for a new database |
+| `commit-migrations/` | Per-commit migration manifests; see its [README](commit-migrations/README.md) |
+| `nat-parser/`, `dns-parser/` | Traffic log parsers (separate services) |
 
-## Architecture
+`app/` is bind-mounted into the container, so a code change takes effect after
+`docker compose restart web`.
 
-```
-User Device → HP5130 Switch → RADIUS (MAC Auth) → VLAN 99 (Registration)
-                ↓
-          Captive Portal (Web)
-                ↓
-          Registration/Verification
-                ↓
-          RADIUS CoA → Move to Appropriate VLAN
-```
+## Public and user pages
 
-## Components
+| Route | Purpose |
+|---|---|
+| `/`, `/portal` | Entry point. Shows the blocked page for a blocked device, otherwise goes to `/register`. A request from an address with no lease goes to `/login` |
+| `/generate_204`, `/hotspot-detect.html`, `/ncsi.txt`, `/connecttest.txt`, `/success.txt`, … | Operating-system captive-portal probes; all redirect to `/register` |
+| `/.well-known/captive-portal` | RFC 8908 captive-portal API |
+| `/register` | Registration form, and the status page for a registered device |
+| `/register/preview-outcome` | Returns the "What happens next?" text for the details entered so far |
+| `/api/device-status`, `/api/registration-status`, `/api/block-status` | Polled by the pages to follow a device's progress |
+| `/pending-approval`, `/request-rejected`, `/registered`, `/status` | Result pages |
+| `/wrong-vlan`, `/wrong-vlan/request-change` | Shown to a registered device on a network other than its assigned one; lets the owner ask to move to this network |
+| `/blocked`, `/api/request-unblock` | Blocked page, and its button that e-mails the administrators |
+| `/confirm/<token>`, `/reject/<token>` | Accept or reject a device from the confirmation e-mail |
+| `/unregister/<token>` | Unregister a device from the link in the e-mail |
+| `/set-network-password/<token>`, `/forgot-network-password` | Set or reset the user's network password |
+| `/login`, `/logout` | User sign-in with e-mail and network password |
+| `/user_home` | Edit profile, change password, list and abandon own devices, request adoption |
+| `/adopt`, `/adopt/change-vlan` | Adopt an unregistered device; move an owned wired device to another VLAN |
 
-1. **Web Application** (Flask): Captive portal and admin interface
-2. **PostgreSQL**: Database for users, devices, and registration requests
-3. **Redis**: Session storage and caching
-4. **RADIUS Server** (FreeRADIUS): MAC authentication and CoA
-5. **NPM** (Nginx Proxy Manager): Reverse proxy with SSL
+The device is identified from the request's source address, looked up in the
+Kea lease file, the Kea control socket, then the `ip_leases` table. A MAC
+address supplied by the browser is accepted only by the read-only status
+polls, never for a decision.
 
-## VLAN Structure
+`/login`, `/user_home` and the adoption pages work **only from the site
+network**: the request must come from an address that Kea has leased. A device
+whose ownership has been validated is signed in as its owner automatically.
 
-| Status | VLAN ID | Description |
-|--------|---------|-------------|
-| friars | 10 | Friars network |
-| staff | 20 | Staff network |
-| students | 30 | Students network |
-| guests | 40 | Guests network |
-| contractors | 50 | Contractors network |
-| volunteers | 60 | Volunteers network |
-| iot | 70 | IoT devices |
-| restricted | 90 | Restricted access (failed verification) |
-| unregistered | 99 | Registration/captive portal VLAN |
+### Registration
 
-## Installation
+The form asks for e-mail, name, phone number and device type; a wired device
+on the unregistered VLAN also chooses a VLAN from those marked "wired". What
+happens next is decided by `core/registration_outcome.py`:
 
-### 1. Prerequisites
+| Outcome | When | Result |
+|---|---|---|
+| `auto_confirm` | VLAN allowed for the user, no password needed | Registered now. The confirmation e-mail has an **Accept** link; if it is not used within `WIFI_CONFIRM_TIMEOUT_SEC` the device is unregistered |
+| `auto_trusted` | As above, and this owner has already validated this device | Registered now, nothing to accept |
+| `password_auto` | VLAN allowed, and the VLAN requires a password | Password step, then registered now, nothing to accept |
+| `admin_approval` | VLAN not allowed for the user | Request e-mailed to the administrators |
+| `password_admin` | VLAN not allowed, and it requires a password | Password step, then the request goes to the administrators |
+| `blocked` | The user is blocked | The device is blocked |
 
-- Raspberry Pi (or Linux server) with Docker and Docker Compose
-- HP5130 switch configured for MAC authentication
-- FreeRADIUS configured for MAC authentication
-- Network connectivity between Pi, switch, and devices
+A VLAN is *allowed* for a user if it is in the e-mail domain's policy or the
+user's allow list, and not in the user's deny list. When an already-registered
+device asks to move networks, the user's "require approval for every device"
+flag and password-approval mode can also force administrator approval.
 
-### 2. Clone or Copy Files
+The password step accepts the user's network password. If the user's e-mail
+domain is listed in `DOMAIN_AUTH_PROVIDERS`, it also accepts the Microsoft 365
+password for that address; with `DOMAIN_AUTH_REQUIRE_MFA=true` an account that
+needs MFA completes a device-code sign-in instead. A user who has no network
+password is e-mailed a link to set one.
 
-The captive portal is in the `captive-portal/` directory with the following structure:
+### Adoption
 
-```
-captive-portal/
-├── docker-compose.yml
-├── .env.example
-├── init-db.sql
-└── app/
-    ├── Dockerfile
-    ├── requirements.txt
-    ├── app.py
-    ├── models.py
-    ├── radius_coa.py
-    ├── email_service.py
-    └── templates/
-        ├── base.html
-        ├── register.html
-        ├── status.html
-        ├── admin_login.html
-        ├── admin_dashboard.html
-        ├── admin_add_user.html
-        ├── admin_edit_user.html
-        └── admin_approve_request.html
-```
+From the home page a user can adopt an unregistered device on a VLAN their
+adoption policy allows; devices on other VLANs can be requested, which e-mails
+the administrators. A wired device waiting on the unregistered VLAN is adopted
+onto a wired VLAN the user may adopt on. Users flagged "require approval for
+every device" always go through approval.
 
-### 3. Configure Environment
+## Admin area
+
+`/admin/login` takes a username and password, then a TOTP code. An admin who
+has not set up TOTP is sent to set it up before anything else, and one flagged
+"must change password" is sent to change it. There is an e-mailed
+password-reset link.
+
+The first admin account is created at start-up, when the `admins` table is
+empty, from `PORTAL_ADMIN_USER` (default `admin`) and `PORTAL_ADMIN_PASSWORD`,
+with every permission.
+
+| Permission | Section | What it does |
+|---|---|---|
+| `can_manage_users` | Dashboard (`/admin`) | Pending requests, unregistered devices, users, registered devices, fixed-IP reservations, e-mail domain policies, active-lease counts. Add, edit, import, export, block and delete users; assign, reassign and approve devices |
+| `can_manage_vlans` | VLAN configuration | Name, SSID, wired availability, password requirement, subnet size, ISP router, visible VLANs and DoH permission per VLAN. Saving pushes switch and Kea changes in the background |
+| `can_manage_switch_ports` | Switch ports, Switch health | Port roles per switch (refreshed from the switch's own configuration); power, fan and temperature readings |
+| `can_manage_isp_routers` | ISP routers | Routers, their uplink VLAN, switch port and NAT logger type; pushes ACL, routing and NQA configuration |
+| `can_view_traffic` | Traffic | Searchable DNS and NAT logs |
+| `can_manage_pihole` | Pi-hole | Blocking on/off, allow and deny lists, blocked queries |
+| `can_manage_firmware` | Firmware, Backups | Update to a newer commit or roll back, with pre-flight checks and migrations; list, run and download backups |
+| `can_manage_admins` | Admin accounts | Create, edit and delete admins, reset passwords and MFA |
+
+Blocking, unblocking, deleting, disconnecting and changing the VLAN of a
+single device require an admin login but no specific permission.
+
+Dashboard tables are sorted, searched and paged without reloading the page,
+and each admin can hide sections they do not use.
+
+What the main actions do:
+
+| Action | Effect |
+|---|---|
+| Assign an unregistered device | Sets owner and VLAN, marks ownership validated, adds the Kea reservation. On its assigned VLAN the device is released at once; otherwise it is marked `wrong_vlan`, and a wired device is sent a CoA and its port bounced |
+| Approve a request | As assign, for the VLAN chosen on the approval page (defaults to the one requested) |
+| Reject a request | Requires a reason, which the user is shown. Marks the device blocked |
+| Block / unblock a device | See [BLOCKED_POOL_IMPLEMENTATION.md](../BLOCKED_POOL_IMPLEMENTATION.md) |
+| Block a user | Blocks the user and every device they own |
+| Unblock a user | Clears the user's block only; devices are unblocked one by one |
+| Reassign a device | Closes the current ownership row and opens a new one; can also change VLAN and name |
+| Delete (unregister) a device | Re-applies the captive state to its address, deletes its Kea reservations, closes ownership |
+| Edit a user | Name, phone, start and expiry dates, notes, network password, per-user VLAN allow and deny lists for access and for adoption, "require approval for every device", "sync to all sites" |
+| Fixed IP | Reserves an address in Kea for a registered device |
+
+A user's start and expiry dates are recorded and shown. They are not checked
+by the DHCP hook or by registration, so an expired user's registered devices
+keep their access; an expired user is only refused automatic sign-in to the
+home page from their own device.
+
+## E-mail
+
+All mail is sent through Microsoft Graph (`GRAPH_TENANT_ID`,
+`GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET`, `GRAPH_FROM_EMAIL`); there is no
+SMTP path. Sending is asynchronous with retries (`EMAIL_ASYNC`,
+`EMAIL_MAX_RETRIES`). Set-up is in
+[MICROSOFT_GRAPH_SETUP.md](MICROSOFT_GRAPH_SETUP.md).
+
+Messages: registration confirmation (with accept, reject and unregister
+links), approval outcome, wrong-network notice, set and reset network
+password, blocked-device notice, and, to administrators, approval requests,
+unblock requests, and admin password set-up and reset.
+
+## Configuration
+
+Everything comes from `.env` at the repository root through the `web`
+service's `environment:` block in `docker-compose.yml`, which is the full list.
+The main groups:
+
+| Group | Variables |
+|---|---|
+| Required | `SECRET_KEY`, `DB_PASSWORD`, `PORTAL_URL`, `PORTAL_IP`, `HIJACK_DNS_IP`, `NETWORK_WORD`, `VLAN_PREFIX_MAP`, `SWITCH_HOSTS`, `RADIUS_SECRET`, `RADIUS_SERVER`, `PORTAL_ADMIN_PASSWORD` |
+| Network | `VALID_VLANS`, `MANAGEMENT_VLAN`, `WIRED_VLAN`, `ISP_VLANS`, `EXTERNAL_VLANS`, `VLAN_DEFAULTS`, `WAN_IFACE` |
+| Switch access | `SWITCH_USER`, `SWITCH_KEY_PATH`, `SWITCH_SSH_PORT`, `SWITCH_SSH_KNOWN_HOSTS`, `SWITCH_SSH_HOSTKEY_POLICY`, `SWITCH_POE`, `SWITCH_REPLUG_ENABLED` (port bounce after a wired VLAN change; false unless set) |
+| E-mail | `GRAPH_*`, `ADMIN_EMAIL` |
+| Registration | `WIFI_CONFIRM_TIMEOUT_SEC` (1200), `WIFI_CONFIRM_SWEEP_INTERVAL_SEC` (30), `DOMAIN_AUTH_PROVIDERS`, `DOMAIN_AUTH_REQUIRE_MFA` |
+| Multi-site | `CENTRAL_API_URL`, `CENTRAL_API_KEY`, `CENTRAL_SITE_ID`, `CENTRAL_PUSH_SECRET`, `CENTRAL_POLL_INTERVAL_SEC` (10), `CENTRAL_REQUEST_TIMEOUT_SEC` (8) |
+| Optional enforcement | `AP_INGRESS_ACL_ENABLED` (0), `AP_INGRESS_ACL_DRY_RUN` (1), `PI_FW_ENABLED` |
+| Display | `TIMEZONE`, `INSTITUTION_URL`, `INSTITUTION_BUTTON_TEXT`, `USAGE_POLICY_TEXT` |
+
+## Running and checking
 
 ```bash
-cd captive-portal
-cp .env.example .env
-nano .env
+docker compose logs -f web
+docker compose restart web
+curl -s http://127.0.0.1:8081/health
+python3 -m unittest discover -s tests        # from the repository root
 ```
 
-Edit `.env` with your settings:
-
-```bash
-# Database password
-DB_PASSWORD=your_secure_password
-
-# Secret key for Flask (generate with: python -c 'import secrets; print(secrets.token_hex(32))')
-SECRET_KEY=your_secret_key_here
-
-# SMTP settings (for Gmail, use app password)
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USER=your_email@gmail.com
-SMTP_PASSWORD=your_app_password
-SMTP_FROM=noreply@yourdomain.com
-ADMIN_EMAIL=admin@yourdomain.com
-
-# RADIUS settings
-RADIUS_SECRET=testing123
-RADIUS_SERVER=192.168.99.4
-RADIUS_NAS_IP=192.168.99.1
-
-# Portal URL (will be set up with NPM)
-PORTAL_URL=https://portal.yourdomain.com
-
-# Security settings
-EMAIL_VERIFICATION_REQUIRED=false
-VERIFICATION_TIMEOUT_MINUTES=15
-```
-
-### 4. Start Services
-
-```bash
-docker-compose up -d
-```
-
-Check logs:
-```bash
-docker-compose logs -f
-```
-
-### 5. Configure Nginx Proxy Manager
-
-1. Access NPM admin interface (usually at `http://raspberry-pi-ip:81`)
-2. Add a new Proxy Host:
-   - **Domain Names**: `portal.yourdomain.com` (or use IP for testing)
-   - **Scheme**: `http`
-   - **Forward Hostname/IP**: `captive-portal-web` (or Pi's IP)
-   - **Forward Port**: `8080`
-   - **SSL**: Enable if you have a domain and want SSL
-
-3. (Optional) For captive portal detection, you may also want to set up:
-   - Proxy host for `captiveportal.apple.com` → your portal
-   - Proxy host for `connectivitycheck.gstatic.com` → your portal
-
-### 6. Configure FreeRADIUS for CoA
-
-Edit FreeRADIUS configuration to enable CoA:
-
-**File: `/etc/raddb/sites-enabled/coa`** (or create it):
-
-```
-server coa {
-    listen {
-        type = coa
-        ipaddr = *
-        port = 3799
-    }
-
-    recv-coa {
-        ok
-    }
-
-    send-coa {
-        ok
-    }
-}
-```
-
-**File: `/etc/raddb/clients.conf`** - Add captive portal as a client:
-
-```
-client captive-portal {
-    ipaddr = 192.168.99.4
-    secret = testing123
-    coa_server = yes
-}
-```
-
-Restart FreeRADIUS:
-```bash
-docker-compose -f ../freeradius/docker-compose.yml restart
-```
-
-### 7. DNS/Captive Portal Detection
-
-For automatic captive portal detection, configure your DNS server or router to redirect captive portal detection domains to your portal:
-
-- `captiveportal.apple.com` → your portal IP
-- `connectivitycheck.gstatic.com` → your portal IP
-- `www.msftconnecttest.com` → your portal IP
-
-Alternatively, use iptables rules on the Pi to redirect HTTP traffic from VLAN 99.
-
-## Usage
-
-### For Network Administrators
-
-#### 1. Access Admin Panel
-
-Navigate to `https://portal.yourdomain.com/admin/login`
-
-Default credentials:
-- Username: `admin`
-- Password: `admin123`
-
-**⚠️ IMPORTANT**: Change the default admin password immediately!
-
-To set a custom password, generate a hash:
-```bash
-python -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('your_new_password'))"
-```
-
-Then add to `.env`:
-```bash
-ADMIN_PASSWORD_HASH='the_hash_you_generated'
-```
-
-#### 2. Pre-Register Users (Scenario 1)
-
-1. Click "Add New User"
-2. Fill in:
-   - Email address (required)
-   - Name and phone (optional)
-   - Access level (status)
-   - Begin and expiry dates
-3. Save
-
-When the user connects and registers, they'll automatically get access if:
-- They use the correct email address
-- Current date is within their access period
-
-#### 3. Approve Registration Requests (Scenario 2)
-
-When an unknown user tries to register:
-1. You receive an email notification
-2. Click the link in the email or go to admin dashboard
-3. Review the request details
-4. Contact the user to verify identity
-5. Approve with appropriate access level and dates
-6. The user's device is immediately moved to the correct VLAN
-
-### For End Users
-
-#### Registering a Device
-
-1. Connect to WiFi or plug into an Ethernet port (GigabitEthernet1/0/19 or 1/0/21)
-2. Device is placed on VLAN 99 (unregistered)
-3. Try to access any website - you'll be redirected to the captive portal
-4. Fill in the registration form:
-   - Email address
-   - First and last name
-   - Phone number (optional)
-5. Submit
-
-**If pre-registered:**
-- Email verification may be required (check email)
-- Or immediately get access if verification is disabled
-- Device moves to appropriate VLAN based on status
-
-**If not pre-registered:**
-- See a message that admin will review
-- Admin receives email notification
-- Wait for admin to approve
-- Once approved, device gets access
-
-#### Checking Status
-
-Navigate to the status page to see:
-- Current registration status
-- Access level
-- VLAN assignment
-- Expiry date
-
-## Configuration Options
-
-### Email Verification
-
-Set in `.env`:
-```bash
-EMAIL_VERIFICATION_REQUIRED=true  # or false
-VERIFICATION_TIMEOUT_MINUTES=15
-```
-
-When enabled:
-- User receives verification email after registration
-- Must click link within timeout period
-- If expired, device moves to restricted VLAN (90)
-
-### VLAN Mappings
-
-Manage VLAN IDs in the admin UI at `/admin/vlan-config`.
-
-### SMTP Settings
-
-For Gmail:
-1. Enable 2FA on your Google account
-2. Generate an "App Password"
-3. Use the app password in `SMTP_PASSWORD`
-
-For other email providers, adjust `SMTP_HOST` and `SMTP_PORT`.
-
-## Troubleshooting
-
-### Captive Portal Not Appearing
-
-1. **Check DNS**: Ensure captive portal detection domains redirect to portal
-2. **Check routing**: VLAN 99 devices should be able to reach the portal
-3. **Check NPM**: Verify proxy host is configured correctly
-4. **Check firewall**: Ensure port 8080 (or 80/443 via NPM) is accessible
-
-### CoA Not Working
-
-1. **Check FreeRADIUS**: Ensure CoA server is enabled
-2. **Check client config**: Captive portal must be defined as a client in FreeRADIUS
-3. **Check secret**: RADIUS_SECRET must match in both places
-4. **Check logs**: `docker-compose logs web` for CoA errors
-
-### Device Not Getting MAC Address
-
-The portal resolves the MAC from the client IP seen by the reverse proxy
-(`X-Real-IP` set by Nginx Proxy Manager), via:
-- the Kea lease file
-- the Kea control socket
-- the `ip_leases` table
-
-A browser-supplied `mac` query parameter is only accepted by the read-only
-status-polling endpoints (`/api/device-status`, `/api/registration-status`,
-`/api/block-status`), and only when the IP lookup finds nothing (the window
-while a device moves VLANs). It is never used for login, adoption or
-registration. The former `X-Client-MAC` header is no longer honoured.
-
-If detection fails on-site, check that the device's IP appears in
-`kea/leases/kea-leases4.csv` and that NPM is forwarding `X-Real-IP`.
-
-### Email Not Sending
-
-1. **Check SMTP settings**: Verify host, port, username, password
-2. **Check logs**: `docker-compose logs web` for email errors
-3. **Test SMTP**: Use a simple Python script to test SMTP connection
-4. **Check firewall**: Ensure outbound SMTP port is open
-
-## Security Considerations
-
-1. **Change default admin password** immediately
-2. **Use HTTPS** (configure SSL in NPM)
-3. **Secure the database** (change DB_PASSWORD)
-4. **Restrict admin access** (firewall, VPN, etc.)
-5. **Regular updates** (update Docker images)
-6. **Secure email** (use app passwords, not account passwords)
-7. **Monitor logs** regularly for suspicious activity
-
-## Network Configuration
-
-### HP5130 Switch Configuration
-
-Your current config already has MAC authentication enabled on ports. Ensure:
-
-1. **VLAN 99** is accessible from registration ports
-2. **RADIUS server** is properly configured (already done)
-3. **CoA** is supported and enabled
-
-### UniFi AP Configuration
-
-If using UniFi AP:
-1. Configure SSIDs for different VLANs
-2. Enable "Guest Portal" redirect (optional)
-3. Set RADIUS profile for MAC authentication
-
-## Maintenance
-
-### View Logs
-
-```bash
-# All services
-docker-compose logs -f
-
-# Specific service
-docker-compose logs -f web
-docker-compose logs -f db
-```
-
-### Backup Database
-
-```bash
-docker-compose exec db pg_dump -U portal_user captive_portal > backup.sql
-```
-
-### Restore Database
-
-```bash
-docker-compose exec -T db psql -U portal_user captive_portal < backup.sql
-```
-
-### Update Application
-
-```bash
-docker-compose down
-docker-compose build --no-cache
-docker-compose up -d
-```
-
-## Advanced Configuration
-
-### Custom VLAN Assignment Logic
-
-Edit `app/app.py` to customize VLAN assignment based on:
-- Time of day
-- Device type
-- Number of active devices
-- Custom business logic
-
-### Integration with External Systems
-
-The portal can be extended to integrate with:
-- Active Directory / LDAP
-- Student information systems
-- HR systems
-- Custom authentication providers
-
-### API Endpoints
-
-The portal exposes a `/health` endpoint for monitoring. Additional API endpoints can be added for:
-- Device registration via API
-- Status queries
-- Admin operations
-
-## Support
-
-For issues specific to:
-- **HP5130 Switch**: Check HP documentation for MAC authentication
-- **FreeRADIUS**: Check FreeRADIUS documentation and logs
-- **Docker**: Check Docker and Docker Compose logs
-- **This Portal**: Check application logs in `docker-compose logs web`
-
-## License
-
-This captive portal is provided as-is for your network infrastructure needs.
-
-## Changelog
-
-### Version 1.0.0 (2025-11-05)
-- Initial release
-- User registration portal
-- Admin dashboard
-- RADIUS CoA integration
-- Email verification
-- Request approval workflow
-- Multiple VLAN support
+`/health` returns the database state and whether the lease sweeper, the
+confirmation sweeper and the central worker are still running; the watchdog
+polls it.

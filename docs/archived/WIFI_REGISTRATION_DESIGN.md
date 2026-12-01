@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> It proposed separate registered and unregistered DHCP pools. That was not kept: an unregistered device gets a main-pool address that is blocked individually, so its address does not change when it registers. See [SYSTEM_OVERVIEW.md](../../SYSTEM_OVERVIEW.md).
+
 # WiFi Registration System Design
 
 ## Problem Statement

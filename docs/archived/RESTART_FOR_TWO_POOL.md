@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> It was a one-off restart note for an earlier change; the per-directory `docker compose` projects and config files it names no longer exist. For current commands see [QUICK_REFERENCE.md](../../QUICK_REFERENCE.md).
+
 # Restart Guide - Two-Pool Blocked Implementation
 
 ## What Changed

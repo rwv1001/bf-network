@@ -1,25 +1,42 @@
 # NAT Logging System
 
-Comprehensive NAT session tracking for UDM Pro with PostgreSQL storage and automatic recovery.
+NAT session tracking for the site's ISP routers, with PostgreSQL storage and
+automatic recovery. The `nat-parser` service is part of the top-level
+`docker-compose.yml`.
+
+Each ISP router's logger type is chosen on the admin **ISP routers** page
+(`isp_routers.nat_logger_type`):
+
+| Type | Router | Install script the parser uses | SSH key (in the host user's `~/.ssh`, mounted at `/config`) |
+|---|---|---|---|
+| `udm` | UniFi Dream Machine | `scripts/udm-nat-logger-persist.sh` | `udm_key` |
+| `openwrt` | OpenWRT / Teltonika | `scripts/tel-nat-logger-install.sh` | `tel_key` |
+| `opnsense` | OPNsense | `scripts/opnsense-nat-logger-install.sh` | `tel_key` |
+| `none` | No NAT logging for this router | — | — |
+
+The rest of this document uses a UDM at `192.168.1.1` and a server at
+`192.168.99.4` as the example; the other router types follow the same path.
 
 ## Architecture
 
 ```
-UDM (192.168.1.1)
+ISP router (e.g. UDM, 192.168.1.1)
   └─→ conntrack events
-      └─→ rsyslog @ 192.168.99.4:514
-          └─→ remote-syslog.log
+      └─→ syslog to the server (PORTAL_IP:514)
+          └─→ syslog-container/logs/remote-syslog.log
               └─→ nat-parser container
-                  └─→ PostgreSQL (captive_portal db)
+                  └─→ PostgreSQL (portal database, table nat_sessions)
 ```
 
 ## Features
 
-- **UDM Logger**: Monitors conntrack for SNAT events from VLANs 192.168.1-95
-- **Session Grouping**: Combines log entries < 60s apart into single sessions
-- **Auto-Recovery**: Reinstalls UDM logger if logs stop for 1 hour
-- **Persistence**: UDM logger survives reboots and firmware upgrades
-- **Centralized Storage**: Sessions stored in same database as captive portal
+- **Router logger**: Monitors conntrack for SNAT events from the user VLANs
+- **Sessions**: Built from conntrack NEW / UPDATE / DESTROY events; log lines without an event type are grouped when less than 60 s apart
+- **Auto-Recovery**: Reinstalls a router's logger if no NAT log lines arrive for 1 hour
+- **Persistence**: The UDM logger survives reboots and firmware upgrades
+- **Centralized Storage**: Sessions stored in the same database as the captive portal
+- **Retention**: Sessions older than `NAT_RETENTION_DAYS` (default 90) are deleted
+- **Attribution**: Each session records the source MAC and switch port where known
 
 ## Prerequisites
 
@@ -31,7 +48,7 @@ UDM (192.168.1.1)
 
 2. **Syslog Container Running**
    - Filter configured for NAT-Logger entries only
-   - Located at `/home/admin/bf-network/syslog-container/logs/remote-syslog.log`
+   - Writes `syslog-container/logs/remote-syslog.log` in the repository
 
 3. **Captive Portal Database**
    - PostgreSQL container running
@@ -42,8 +59,8 @@ UDM (192.168.1.1)
 ### 1. Deploy UDM Logger
 
 ```bash
-# Copy installation script to UDM
-scp -i ~/.ssh/udm_key /home/admin/bf-network/scripts/udm-nat-logger-persist.sh \
+# Copy installation script to UDM (run from the repository root)
+scp -i ~/.ssh/udm_key scripts/udm-nat-logger-persist.sh \
     root@192.168.1.1:/tmp/
 
 # Execute on UDM (installs to /mnt/data with boot persistence)
@@ -61,12 +78,7 @@ ssh -i ~/.ssh/udm_key root@192.168.1.1 \
 ### 2. Start NAT Parser Container
 
 ```bash
-cd /home/admin/bf-network/captive-portal
-
-# Build and start all services (including nat-parser)
-docker compose up -d --build
-
-# Or just start nat-parser if other services already running
+# From the repository root: the parser is part of the main stack
 docker compose up -d --build nat-parser
 ```
 
@@ -128,18 +140,21 @@ LIMIT 10;
 
 ## Database Schema
 
-**Table: `nat_sessions`**
+**Table: `nat_sessions`** (defined in `init-db.sql`)
 ```sql
 - id (SERIAL PRIMARY KEY)
 - src_ip (INET) - Source IP from internal network
 - src_port (INTEGER) - Source port from internal network
 - dst_ip (INET) - Destination IP
 - dst_port (INTEGER) - Destination port
-- protocol (VARCHAR) - tcp/udp
-- session_start (TIMESTAMP) - First packet time
-- session_end (TIMESTAMP) - Last packet time (within 60s gap)
-- packet_count (INTEGER) - Number of log entries in session
-- created_at, updated_at (TIMESTAMP)
+- session_start (TIMESTAMP) - First event time
+- session_end (TIMESTAMP) - Last event time
+- packet_count (INTEGER) - Conntrack packet counter when available, else NULL
+- event_count (INTEGER) - Number of log entries in the session
+- wan_src_port (INTEGER) - Source port after NAT, when logged
+- start_event_seen, end_event_seen (BOOLEAN) - Whether NEW and DESTROY events were seen
+- src_mac, switch_host, switch_iface - Device and switch port, where known
+- created_at (TIMESTAMP)
 ```
 
 **Views:**
@@ -165,30 +180,36 @@ Session 2: start=23:07:28, end=23:07:45, duration=17s, packets=2
 
 ## Auto-Recovery
 
-If no NAT logs are received for 1 hour, the parser will:
-1. Wait 1 hour since last log entry
-2. Attempt SSH to UDM at `192.168.1.1`
-3. Copy `/config/udm-nat-logger-persist.sh` to UDM
-4. Execute installation script
-5. Wait 5 minutes before next attempt (if failed)
-6. Log all attempts to container logs
+If no NAT logs are received for 1 hour, the parser will, for each router whose
+logger type is not `none`:
+1. Attempt SSH to the router at its `gateway_ip` from `isp_routers`
+2. Copy the install script for its type from `/scripts` to the router
+3. Execute the installation script
+4. Wait 5 minutes before the next attempt (if failed)
+5. Log all attempts to container logs
 
 **Requirements for auto-recovery:**
-- `/home/admin/.ssh/udm_key` mounted to container
-- UDM must be reachable via SSH
-- If UDM unreachable, logs error but continues monitoring
+- The router's SSH key present in the host user's `~/.ssh` (mounted at `/config`): `udm_key` for a UDM, `tel_key` for the other types
+- The router must be reachable via SSH
+- If the router is unreachable, the parser logs an error and continues monitoring
+
+The watchdog separately alerts if `remote-syslog.log` stops growing.
 
 ## Configuration
 
-Environment variables in `docker-compose.yml`:
+Set in `.env`; `docker-compose.yml` passes them to the container under the
+names in the second column:
 
-```yaml
-UDM_HOST: 192.168.1.1                    # UDM IP address
-SESSION_GAP_SECONDS: 60                  # Max gap to group into same session
-STALE_LOG_THRESHOLD_SECONDS: 3600        # 1 hour - trigger reinstall
-CHECK_INTERVAL_SECONDS: 5                # How often to check log file
-REINSTALL_COOLDOWN_SECONDS: 300          # 5 min between reinstall attempts
-```
+| `.env` variable | In the container | Default | Meaning |
+|---|---|---|---|
+| `NAT_SESSION_GAP_SECONDS` | `SESSION_GAP_SECONDS` | 60 | Max gap to group legacy log lines into one session |
+| `NAT_STALE_LOG_THRESHOLD_SECONDS` | `STALE_LOG_THRESHOLD_SECONDS` | 3600 | Silence before a reinstall is attempted |
+| `NAT_CHECK_INTERVAL_SECONDS` | `CHECK_INTERVAL_SECONDS` | 5 | How often the log file is read |
+| `NAT_REINSTALL_COOLDOWN_SECONDS` | `REINSTALL_COOLDOWN_SECONDS` | 300 | Minimum time between reinstall attempts |
+| `NAT_RETENTION_DAYS` | `RETENTION_DAYS` | 90 | Age at which sessions are deleted |
+| `USER_VLAN_MIN`, `USER_VLAN_MAX` | same | `192.168.2.0`, `192.168.95.255` | Source address range that is logged; passed to the router install scripts |
+
+`docker-compose.yml` also passes `UDM_HOST`, but the parser does not read it; the router address always comes from `isp_routers`.
 
 ## Troubleshooting
 
@@ -206,7 +227,7 @@ REINSTALL_COOLDOWN_SECONDS: 300          # 5 min between reinstall attempts
 
 3. Check syslog container receiving logs:
    ```bash
-   tail -f /home/admin/bf-network/syslog-container/logs/remote-syslog.log
+   tail -f syslog-container/logs/remote-syslog.log
    ```
 
 4. Check parser container logs:
@@ -262,10 +283,10 @@ The parser handles log rotation automatically:
 
 ## Performance
 
-- **UDM**: Minimal CPU impact - only logs NEW/ESTABLISHED conntrack events
+- **Router**: Minimal CPU impact - only conntrack session events are logged
 - **Parser**: Checks log every 5 seconds, processes new lines only
 - **Database**: Indexed for fast queries on src_ip, time range, active sessions
-- **Storage**: ~100 bytes per session, compress old data as needed
+- **Storage**: ~100 bytes per session; old sessions are deleted after `NAT_RETENTION_DAYS`
 
 ## Uninstalling
 
@@ -279,7 +300,7 @@ ssh -i ~/.ssh/udm_key root@192.168.1.1 "kill \$(cat /var/run/nat_logger.pid); \
 
 ### Remove parser container
 ```bash
-cd /home/admin/bf-network/captive-portal
+# From the repository root
 docker compose stop nat-parser
 docker compose rm -f nat-parser
 ```

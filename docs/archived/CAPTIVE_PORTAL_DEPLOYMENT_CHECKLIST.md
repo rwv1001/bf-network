@@ -1,3 +1,6 @@
+> **ARCHIVED — superseded.** Kept for history only; it does not describe the current system.
+> Formerly `captive-portal/DEPLOYMENT_CHECKLIST.md`. It is a checklist for the first stand-alone portal deployment (SMTP, hand-edited FreeRADIUS and switch config). Installation is now done by `installer/installer.sh`.
+
 # Captive Portal - Pre-Deployment Checklist
 
 Use this checklist to ensure your captive portal is properly configured before going live.

@@ -1,219 +1,170 @@
-# Three-Pool WiFi Captive Portal - Quick Reference
+# Operations quick reference
 
-## Pool IP Ranges (Per VLAN)
+Day-to-day commands for a site server. Run `docker compose` from the
+repository root; there is one compose file for the whole stack. Example
+addresses use `192.168.99.4` for `PORTAL_IP`, `192.168.99.5` for
+`HIJACK_DNS_IP` and `192.168.99.2` for a switch.
 
-| Pool | IP Range | Lease | DNS | Access | Who |
-|------|----------|-------|-----|--------|-----|
-| **Registered** | .5 - .127 | 24h | 8.8.8.8 | Full Internet | Approved devices |
-| **Newly Unregistered** | .128 - .191 | 60s | 192.168.X.4 | Portal only | First seen <30 min |
-| **Old Unregistered** | .192 - .254 | 24h | 192.168.X.4 | Portal only | First seen >30 min |
-
-## Quick Commands
-
-### Check kea-sync Service
-```bash
-sudo systemctl status kea-sync
-sudo journalctl -u kea-sync -f -n 50
-```
-
-### Restart Kea DHCP
-```bash
-cd /home/admin/bf-network/kea
-docker compose restart kea-dhcp4
-docker compose logs -f kea-dhcp4
-```
-
-### Query Device Pool Assignments
-```bash
-docker compose -f /home/admin/bf-network/captive-portal/docker-compose.yml exec db \
-  psql -U captive_user -d captive_portal -c \
-  "SELECT mac_address, registration_status, first_seen, 
-   EXTRACT(EPOCH FROM (NOW() - first_seen)) AS age_seconds 
-   FROM devices 
-   ORDER BY first_seen DESC LIMIT 10;"
-```
-
-### Check Kea Reservations
-```bash
-cd /home/admin/bf-network/kea
-docker compose exec kea-dhcp4 sh -c \
-  "echo '{\"command\":\"reservation-get-all\",\"service\":[\"dhcp4\"],\"arguments\":{\"subnet-id\":99}}' | \
-   socat - UNIX-CONNECT:/tmp/kea-dhcp4.sock" | jq .
-```
-
-### View Active Leases
-```bash
-cd /home/admin/bf-network/kea
-docker compose exec kea-dhcp4 cat /kea/leases/kea-leases4.csv | tail -20
-```
-
-### Manually Register Device (via CLI)
-```bash
-docker compose -f /home/admin/bf-network/captive-portal/docker-compose.yml exec db \
-  psql -U captive_user -d captive_portal -c \
-  "UPDATE devices SET registration_status='approved' WHERE mac_address='aa:bb:cc:dd:ee:ff';"
-```
-
-### Manually Add Kea Reservation
-```bash
-cd /home/admin/bf-network/kea
-docker compose exec kea-dhcp4 sh -c \
-  "echo '{\"command\":\"reservation-add\",\"service\":[\"dhcp4\"],\"arguments\":{\"reservation\":{\"hw-address\":\"aa:bb:cc:dd:ee:ff\",\"hostname\":\"mydevice\"},\"subnet-id\":99}}' | \
-   socat - UNIX-CONNECT:/tmp/kea-dhcp4.sock"
-```
-
-### Remove Kea Reservation
-```bash
-cd /home/admin/bf-network/kea
-docker compose exec kea-dhcp4 sh -c \
-  "echo '{\"command\":\"reservation-del\",\"service\":[\"dhcp4\"],\"arguments\":{\"subnet-id\":99,\"identifier-type\":\"hw-address\",\"identifier\":\"aa:bb:cc:dd:ee:ff\"}}' | \
-   socat - UNIX-CONNECT:/tmp/kea-dhcp4.sock"
-```
-
-### Force DHCP Lease Deletion (Immediate Renewal)
-```bash
-cd /home/admin/bf-network/kea
-docker compose exec kea-dhcp4 sh -c \
-  "echo '{\"command\":\"lease4-del\",\"service\":[\"dhcp4\"],\"arguments\":{\"ip-address\":\"192.168.99.150\"}}' | \
-   socat - UNIX-CONNECT:/tmp/kea-dhcp4.sock"
-```
-
-## Troubleshooting
-
-### Device Not Getting Short Lease
-1. Check Kea pool configuration
-2. Verify device not in reservations already
-3. Check Kea logs for errors
-
-### Registration Not Taking Effect
-1. Check kea-sync.py running: `systemctl status kea-sync`
-2. Verify database `first_seen` column exists
-3. Check host reservation created in Kea
-4. Force device to renew DHCP (disconnect/reconnect)
-
-### Portal Not Accessible
-1. Check web service: `docker compose -f /home/admin/bf-network/captive-portal/docker-compose.yml ps`
-2. Verify DNS pointing to portal: `nslookup example.com 192.168.99.4`
-3. Check firewall allows traffic to .4:8080
-
-### Device Stuck in Unregistered Pool
-1. Verify `registration_status='approved'` in database
-2. Check kea-sync logs for errors
-3. Verify PostgreSQL connection works
-4. Manually check Kea reservation exists
-
-## File Locations
-
-| Component | Path |
-|-----------|------|
-| Kea Config | `/home/admin/bf-network/kea/config/dhcp4-simple-pools.json` |
-| kea-sync Script | `/home/admin/bf-network/kea/scripts/kea-sync.py` |
-| kea-sync Service | `/etc/systemd/system/kea-sync.service` |
-| Kea Leases | `/home/admin/bf-network/kea/leases/kea-leases4.csv` |
-| Kea Reservations | `/home/admin/bf-network/kea/data/kea-reservations.json` |
-| Control Socket | `/tmp/kea-dhcp4.sock` |
-| Flask App | `/home/admin/bf-network/captive-portal/app/app.py` |
-| Kea Integration | `/home/admin/bf-network/captive-portal/app/kea_integration.py` |
-| Database | PostgreSQL container (captive_portal DB) |
-
-## Environment Variables (kea-sync)
+## Services
 
 ```bash
-DB_HOST=127.0.0.1
-DB_PORT=5432
-POSTGRES_DB=captive_portal
-POSTGRES_USER=captive_user
-POSTGRES_PASSWORD=<your_password>
-KEA_CONTROL_SOCKET=/tmp/kea-dhcp4.sock
-SYNC_INTERVAL=60
+docker compose ps                         # everything and its health
+docker compose up -d                      # start or reconcile the stack
+docker compose logs -f web                # follow one service
+docker compose restart freeradius         # bounce one service
+docker compose build web && docker compose up -d web    # rebuild after an image change
+curl -s http://127.0.0.1:8081/health      # portal health: database and background threads
 ```
 
-## Important Notes
+Container names: `kea`, `captive-portal-web`, `captive-portal-db`,
+`captive-portal-redis`, `freeradius`, `pihole`, `dnsmasq-hijack`,
+`preauth-relay`, `nat-parser`, `dns-parser`, `portal-tunnel`, `mdns-reflector`,
+`syslog-ng`, `watchdog`, `bf-backup`. The NPM containers are named by compose.
 
-- **DHCP renewal**: Clients renew at T1 (50% of lease time), so 60s lease = ~30s renewal
-- **Pool aging**: Devices automatically age from newly→old unregistered after 30 minutes
-- **Sync frequency**: kea-sync runs every 60 seconds by default
-- **Database index**: `first_seen` field indexed for performance
-- **MAC format**: Kea uses lowercase colon-separated (aa:bb:cc:dd:ee:ff)
+The portal's Python code is bind-mounted into the web container, so a code
+change needs `docker compose restart web`, not a rebuild. Restarting `web`
+re-pushes the switch ACL baseline, every current per-device block and the
+access-point port settings.
 
-## Testing Sequence
+`kea/config/dhcp4.json` is generated each time the `kea` container starts. Do
+not edit it; change `.env`, the admin VLAN page, or
+`scripts/generate-kea-config.py`, then `docker compose restart kea`.
 
-1. **New device connects** → Gets .128-.191 IP (60s lease)
-2. **Portal accessible** → Can browse to 192.168.X.4:8080/portal
-3. **User registers** → Form submission, emails sent
-4. **Admin approves** → Database updated, Kea reservation created
-5. **Wait 30-60s** → Device renews DHCP
-6. **Gets .5-.127 IP** → 24h lease, public DNS
-7. **Full internet** → All websites accessible
-8. **After 30 min** (unregistered) → Move to .192-.254 (24h lease)
-9. **Unregister link** → Removes reservation, back to walled garden
+## What a device is doing
 
-## Performance Metrics
-
-- **Registration to activation**: 30-60 seconds (limited by DHCP renewal)
-- **Portal response time**: <500ms
-- **kea-sync latency**: <5 seconds
-- **DHCP lease acquisition**: <1 second
-- **Database query time**: <100ms
-
-## Security Considerations
-
-- ✅ DHCP snooping enabled (prevents IP spoofing)
-- ✅ MAC address validation (normalized format)
-- ✅ Email verification required
-- ✅ Admin approval workflow
-- ✅ Unregister tokens (time-limited)
-- ✅ Walled garden enforcement (firewall rules)
-- ✅ Database indexing (prevents DoS via slow queries)
-
-## Capacity Planning
-
-| Component | Limit | Notes |
-|-----------|-------|-------|
-| Registered IPs | 123 per VLAN | .5 to .127 = 123 addresses |
-| Newly Unregistered | 64 per VLAN | .128 to .191 = 64 addresses |
-| Old Unregistered | 63 per VLAN | .192 to .254 = 63 addresses |
-| Total per VLAN | 250 devices | Minus 5 reserved (.1-.4) |
-| kea-sync capacity | ~1000 devices | 60s sync interval |
-| PostgreSQL | Unlimited | With proper indexing |
-
-## Monitoring Checklist
-
-- [ ] kea-sync service running
-- [ ] Kea DHCP responding to requests
-- [ ] PostgreSQL database accessible
-- [ ] Captive portal web service up
-- [ ] DNS redirecting properly
-- [ ] Firewall rules active
-- [ ] Email service working
-- [ ] Disk space for lease database
-- [ ] Log rotation configured
-
-## Emergency Procedures
-
-### All Devices Lose Internet
-1. Check Kea running: `docker compose ps`
-2. Check kea-sync: `systemctl status kea-sync`
-3. Restart Kea: `docker compose restart kea-dhcp4`
-4. Restart kea-sync: `systemctl restart kea-sync`
-
-### Portal Not Loading
-1. Check web service: `docker compose -f /home/admin/bf-network/captive-portal/docker-compose.yml ps`
-2. Check logs: `docker compose logs web`
-3. Restart: `docker compose restart web`
-
-### Database Connection Failures
-1. Check PostgreSQL: `docker compose ps db`
-2. Check credentials in kea-sync service
-3. Test connection: `psql -h 127.0.0.1 -U captive_user -d captive_portal`
-
-### Mass Re-registration Needed
 ```bash
-# Approve all pending devices
-docker compose -f /home/admin/bf-network/captive-portal/docker-compose.yml exec db \
-  psql -U captive_user -d captive_portal -c \
-  "UPDATE devices SET registration_status='approved' WHERE registration_status='pending';"
+# What the DHCP hook decided
+docker logs kea --tail 300 | grep 'DNS Hijack Hook' | grep -i 'aa:bb:cc:dd:ee:ff'
 
-# Wait for kea-sync to process (60 seconds)
-# Or restart it: sudo systemctl restart kea-sync
+# Current Kea leases (address, MAC, …, subnet id = VLAN)
+grep -i 'aa:bb:cc:dd:ee:ff' kea/leases/kea-leases4.csv
+
+# Portal database
+docker exec -it captive-portal-db psql -U portal_user -d captive_portal
 ```
+
+Useful queries:
+
+```sql
+-- One device
+SELECT mac_address, registration_status, internet_accessible, internet_blocked,
+       assigned_vlan, current_vlan, ownership_validated, connection_type, stale
+FROM devices WHERE mac_address = 'aa:bb:cc:dd:ee:ff';
+
+-- Its owner history (end_datetime NULL = current owner)
+SELECT o.start_datetime, o.end_datetime, u.email
+FROM device_ownership o LEFT JOIN users u ON u.id = o.user_id
+WHERE o.mac_address = 'aa:bb:cc:dd:ee:ff' ORDER BY o.start_datetime DESC;
+
+-- Its leases, as the portal recorded them
+SELECT ip_address, vlan_id, lease_start, lease_expiry, from_blocked_pool, dns_hijacked
+FROM ip_leases WHERE mac_address = 'aa:bb:cc:dd:ee:ff' ORDER BY lease_start DESC;
+
+-- Its Kea reservation (class BLOCKED = admin-blocked)
+SELECT dhcp4_subnet_id, ipv4_address, dhcp4_client_classes, user_context
+FROM hosts WHERE dhcp_identifier = decode('aabbccddeeff', 'hex');
+
+-- Which switch port it was last seen on
+SELECT * FROM mac_port_cache WHERE mac_address = 'aa:bb:cc:dd:ee:ff';
+
+-- Requests waiting for an administrator
+SELECT id, email, mac_address, requested_vlan, submitted_at
+FROM registration_requests WHERE status = 'pending' ORDER BY submitted_at;
+
+-- Unregistered devices holding a lease
+SELECT * FROM unregistered_leases ORDER BY expires_at;
+```
+
+## Enforcement state
+
+```bash
+# Addresses with a DNS hijack rule
+sudo iptables -t nat -S PREROUTING | grep -- '--to-destination 192.168.99.5:53'
+
+# Addresses with a per-device switch deny rule
+docker exec captive-portal-db psql -U portal_user -d captive_portal \
+  -c 'SELECT * FROM acl_rule_allocations ORDER BY rule_num'
+
+# The switch ACL worker
+tail -f shared/acl-queue/hp5130-acl-192_168_99_2.log
+cat shared/acl-queue/hp5130-acl-192_168_99_2.queue     # requests not yet applied
+```
+
+To re-push the ACL baseline and all per-device blocks without restarting the
+web container, use the button on the admin ISP routers page.
+
+## DNS
+
+```bash
+dig @192.168.99.4 example.com +short          # normal resolver (Pi-hole)
+dig @192.168.99.5 captive.apple.com +short    # captive resolver: returns the portal
+docker logs dnsmasq-hijack --tail 50
+```
+
+## Switches
+
+SSH with the switch key (`SWITCH_USER`, `SWITCH_KEY_PATH`). Older ciphers must
+be allowed:
+
+```bash
+ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa <user>@192.168.99.2
+```
+
+```
+display interface brief
+display current-configuration interface GigabitEthernet1/0/7
+display mac-address | include aabb-ccdd-eeff
+display acl 3952
+display packet-filter interface Vlan-interface2
+display power
+display fan
+display environment
+```
+
+Port roles are managed on the admin switch-ports page. **Refresh ports** reads
+each port's configuration from the switch and updates the page to match.
+
+## Wired devices
+
+```bash
+docker logs freeradius --tail 100                 # MAC authentication requests and replies
+docker logs captive-portal-web 2>&1 | grep -i coa # Change-of-Authorization sent to a switch
+```
+
+An unknown wired device is placed on the wired-unregistered VLAN. After it is
+registered the portal sends a CoA and bounces its port; if it stays on the
+unregistered VLAN, unplug it and plug it back in.
+
+## Multi-site sync
+
+```sql
+-- Events not yet accepted by bf-central
+SELECT id, event_type, attempts, created_at, last_attempt_at
+FROM central_outbound_events WHERE status = 'pending' ORDER BY created_at;
+```
+
+```bash
+docker logs captive-portal-web 2>&1 | grep -i central | tail -30
+```
+
+## Backups, updates, installation
+
+| Task | Where |
+|---|---|
+| Run or download a backup | Admin **Backups** page, or [docs/RECOVERY.md](docs/RECOVERY.md) |
+| Restore a server, switch, bf-central or the VPS | [docs/RECOVERY.md](docs/RECOVERY.md) |
+| Update to a newer commit, or roll back | Admin **Firmware** page; migrations are described in [captive-portal/commit-migrations/README.md](captive-portal/commit-migrations/README.md) |
+| Install a site, add a switch, start a new site | `sudo ./installer/installer.sh --help` |
+| Alerts | [watchdog/README.md](watchdog/README.md) |
+
+## If something is wrong
+
+| Symptom | First checks |
+|---|---|
+| Nobody gets an address | `docker logs kea --tail 100`; are the VLAN interfaces up (`ip -br addr`)? Kea waits for them at start |
+| New devices get no sign-in window | [DNS_HIJACK_IMPLEMENTATION.md](DNS_HIJACK_IMPLEMENTATION.md#troubleshooting) |
+| Registered device has no internet | Its `devices` row: is it on its `assigned_vlan`? Is there still a hijack rule or an `acl_rule_allocations` row for its address? Is the ACL worker log showing SSH failures? |
+| Blocked device still has internet | Has it renewed yet? Check for the per-device rule, then the Kea reservation's `BLOCKED` class |
+| Wired device stuck on the unregistered VLAN | FreeRADIUS log for its MAC; `mac_port_cache` row (CoA needs to know its switch); replug |
+| Approval e-mails not arriving | `docker logs captive-portal-web 2>&1 \| grep -i graph`; see [captive-portal/MICROSOFT_GRAPH_SETUP.md](captive-portal/MICROSOFT_GRAPH_SETUP.md) |
+| Admin page shows a wrong port role | **Refresh ports** on the switch-ports page |

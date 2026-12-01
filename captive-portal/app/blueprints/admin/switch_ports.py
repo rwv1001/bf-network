@@ -3,7 +3,7 @@ Admin — Switch Port Management (spec section 12 / CODEBASE section 8).
 
 Routes:
   GET  /admin/switch-ports                list all switch ports
-  POST /admin/switch-ports/refresh        re-discover ports from all switches
+  POST /admin/switch-ports/refresh        re-read ports, roles and descriptions from all switches
   POST /admin/switch-ports/update         bulk role update + push to switch
   POST /admin/switch-ports/update-single  AJAX single-port role update
   POST /admin/switch-ports/update-batch   AJAX multi-port role update, one SSH save per switch
@@ -215,31 +215,141 @@ def role_hints_for_ui(roles):
 # Port discovery helpers
 # ---------------------------------------------------------------------------
 
-def _detect_port_role(port_name: str, description: str) -> str:
-    """Infer a port role from its name and description using keyword heuristics."""
-    desc = (description or '').lower()
-    if 'udm' in desc or 'usg' in desc:
+_PHYSICAL_IFACE_RE = re.compile(r'^interface ((?:Ten-)?GigabitEthernet\d+/\d+/\d+)\s*$')
+
+
+def _parse_interface_configs(output: str) -> dict:
+    """{full interface name: [config lines]} from 'display current-configuration interface'.
+
+    A block only counts once its closing '#' is seen, so output cut short by a
+    dropped session never yields a half-read port.
+    """
+    configs = {}
+    name, lines = None, []
+    for raw in (output or '').replace('\r', '').splitlines():
+        if not raw.strip():
+            continue
+        match = _PHYSICAL_IFACE_RE.match(raw)
+        if match:
+            name, lines = match.group(1), []
+        elif name and raw.startswith('#'):
+            configs[name] = lines
+            name = None
+        elif name and raw.startswith(' '):
+            lines.append(raw.strip())
+        else:
+            name = None
+    return configs
+
+
+def _read_interface_configs(switch_host: str, port_names=None) -> dict:
+    """Running interface config of the given ports, or of every port."""
+    if port_names:
+        command = '\n'.join(
+            f'display current-configuration interface {expand_switch_iface_name(port)}'
+            for port in port_names
+        )
+    else:
+        command = 'display current-configuration interface'
+    return _parse_interface_configs(
+        run_switch_command(switch_host, command, disable_paging=True)
+    )
+
+
+def _vlan_set(words) -> set:
+    """Expand a Comware VLAN list such as ['1', 'to', '3', '11'] or ['all']."""
+    vlans = set()
+    words = list(words)
+    i = 0
+    while i < len(words):
+        if words[i] == 'all':
+            return set(range(1, 4095))
+        if not words[i].isdigit():
+            i += 1
+            continue
+        start = end = int(words[i])
+        if i + 2 < len(words) and words[i + 1] == 'to' and words[i + 2].isdigit():
+            end = int(words[i + 2])
+            i += 2
+        vlans.update(range(start, end + 1))
+        i += 1
+    return vlans
+
+
+def classify_port_config(lines, description: str = '') -> str:
+    """Role implied by a port's interface config: the inverse of _build_port_config.
+
+    The config decides. The description is only consulted for a Pi trunk that
+    predates the dedicated native VLAN, which is otherwise indistinguishable
+    from an inter-switch link.
+    """
+    link_type = 'access'
+    access_vlan = pvid = max_user = None
+    permitted, tagged = set(), set()
+    mac_auth = static_binding = False
+    for line in lines:
+        words = line.split()
+        if line.startswith('port link-type ') and len(words) > 2:
+            link_type = words[2]
+        elif line.startswith('port access vlan ') and words[-1].isdigit():
+            access_vlan = int(words[-1])
+        elif line.startswith(('port trunk pvid vlan ', 'port hybrid pvid vlan ')) and words[-1].isdigit():
+            pvid = int(words[-1])
+        elif line.startswith('port trunk permit vlan '):
+            permitted |= _vlan_set(words[4:])
+        elif line.startswith('port hybrid vlan ') and words[-1] == 'tagged':
+            tagged |= _vlan_set(words[3:-1])
+        elif line.startswith('mac-authentication'):
+            mac_auth = True
+            if line.startswith('mac-authentication max-user ') and words[-1].isdigit():
+                max_user = int(words[-1])
+        elif line.startswith('ip source binding '):
+            static_binding = True
+
+    if link_type == 'trunk':
+        pi_native = os.getenv('PI_TRUNK_NATIVE_VLAN', '').strip() or '1028'
+        if str(pvid) == pi_native or 'trunk-to-pi' in (description or '').lower():
+            return 'pi'
+        if get_management_vlan_id() in permitted:
+            return 'inter_switch'
         return 'uplink_udm'
-    if 'migration' in desc and 'ap' in desc:
-        return 'migration_ap'
-    if 'migration' in desc and 'wired' in desc:
-        vlan_match = re.search(r'vlan\s*(\d+)', desc)
-        if vlan_match:
-            return wired_vlan_role_key(int(vlan_match.group(1)))
-        return wired_vlan_role_key(2)
-    if ('unifi' in desc and 'ap' in desc) or \
-       desc.endswith(' ap') or ' ap ' in desc or \
-       '-ap' in desc or desc.startswith('ap'):
-        return 'ap'
-    if 'cheap' in desc and 'ap' in desc:
-        return 'cheapap'
-    if 'pi' in desc or 'kea' in desc or 'portal' in desc:
-        return 'pi'
-    if 'inter-switch' in desc or 'inter switch' in desc or 'isl' in desc:
-        return 'inter_switch'
-    if desc.strip():
-        return 'wired'
+    if link_type == 'hybrid':
+        if mac_auth:
+            return 'cheapap' if (max_user or 0) >= 256 else 'wired'
+        if static_binding:
+            return 'fixed_ip'
+        if tagged:
+            if pvid == 2 and get_management_vlan_id() != 2:
+                return 'migration_ap'
+            return 'ap'
+        return 'unknown'
+    if access_vlan is not None:
+        return wired_vlan_role_key(access_vlan)
     return 'unknown'
+
+
+def _port_state(lines) -> tuple:
+    """(role, description) a port actually has, from its interface config lines."""
+    description = ''
+    for line in lines:
+        if line.startswith('description '):
+            description = line[len('description '):].strip()
+            break
+    return classify_port_config(lines, description), description
+
+
+def _read_port_states(switch_host: str, port_names) -> dict:
+    """{port_name: (role, description)} read back from the switch.
+
+    Ports whose config could not be read are left out.
+    """
+    configs = _read_interface_configs(switch_host, port_names)
+    states = {}
+    for port in port_names:
+        lines = configs.get(expand_switch_iface_name(port))
+        if lines is not None:
+            states[port] = _port_state(lines)
+    return states
 
 
 def _discover_switch_ports(switch_host: str) -> list:
@@ -250,8 +360,8 @@ def _discover_switch_ports(switch_host: str) -> list:
     models, whether or not those ports have saved configuration.
 
     Older firmware/SSH output that cannot be parsed falls back to targeted
-    interface state probes, then obtains the full descriptions as before.
-    Discovery is read-only and does not change port roles or switch config.
+    interface state probes. Each port's description and role then come from
+    its running interface config. Discovery is read-only on the switch.
     """
     def _shorten(name):
         if name.startswith('GigabitEthernet'):
@@ -352,26 +462,25 @@ def _discover_switch_ports(switch_host: str) -> list:
         logger.warning('No ports found via interface discovery on %s', switch_host)
         return []
 
-    # Full descriptions are queried separately (brief descriptions truncate).
+    # The interface config is the source of truth for description and role.
+    # Refuse a partial read: a port missing here would otherwise look blank.
     names = sorted(existing, key=_iface_sort_key)
-    commands = '\n'.join(
-        f'display interface {name} | include Description' for name in names
-    )
-    sections = _split_by_prompts(run_switch_command(switch_host, commands) or '')
+    configs = _read_interface_configs(switch_host)
+    missing = [name for name in names if name not in configs]
+    if missing:
+        logger.warning(
+            'Interface config read from %s is incomplete (%d of %d ports missing); '
+            'leaving its ports unchanged', switch_host, len(missing), len(names),
+        )
+        return []
     ports = []
-    for i, name in enumerate(names):
-        description = ''
-        if i < len(sections):
-            for line in sections[i].splitlines():
-                if 'Description:' in line:
-                    description = line.split('Description:', 1)[1].strip()
-                    break
-        if description.endswith(' Interface') and 'Ethernet' in description:
-            description = ''
+    for name in names:
+        role, description = _port_state(configs[name])
         ports.append({
             'port_name': _shorten(name),
             'link_status': existing[name],
             'description': description,
+            'port_role': role,
         })
 
     logger.info('Discovered %d ports on %s', len(ports), switch_host)
@@ -380,9 +489,12 @@ def _discover_switch_ports(switch_host: str) -> list:
 
 def refresh_switch_ports() -> dict:
     """
-    Discover all switches and upsert ports into switch_ports table.
-    Preserves manually-set roles (only auto-assigns when role is 'unknown').
-    Returns dict: {switch_host: port_count_or_error_string}
+    Discover all switches and upsert their ports into the switch_ports table.
+
+    The switch is the source of truth: each port's role and description come
+    from its interface config and replace whatever the DB holds.
+    Returns {switch_host: {'ports': count, 'changed': [(port, old_role, new_role)]}},
+    or an error string for a switch that could not be read.
     """
     switch_hosts = get_switch_hosts()
     if not switch_hosts:
@@ -394,8 +506,15 @@ def refresh_switch_ports() -> dict:
         if not ports:
             results[host] = 'no ports discovered (check SSH)'
             continue
+        known_roles = dict(db.session.execute(
+            text("SELECT port_name, port_role FROM switch_ports WHERE switch_host = :host"),
+            {'host': host},
+        ).fetchall())
+        changed = []
         for p in ports:
-            auto_role = _detect_port_role(p['port_name'], p['description'])
+            old_role = known_roles.get(p['port_name'])
+            if old_role is not None and old_role != p['port_role']:
+                changed.append((p['port_name'], old_role, p['port_role']))
             db.session.execute(
                 text("""
                     INSERT INTO switch_ports
@@ -406,22 +525,26 @@ def refresh_switch_ports() -> dict:
                         port_description = EXCLUDED.port_description,
                         link_status      = EXCLUDED.link_status,
                         last_discovered  = EXCLUDED.last_discovered,
-                        port_role = CASE
-                            WHEN switch_ports.port_role = 'unknown'
-                            THEN EXCLUDED.port_role
-                            ELSE switch_ports.port_role
-                        END
+                        last_updated = CASE
+                            WHEN switch_ports.port_role <> EXCLUDED.port_role
+                            THEN EXCLUDED.last_updated
+                            ELSE switch_ports.last_updated
+                        END,
+                        port_role = EXCLUDED.port_role
                 """),
                 {
                     'host': host,
                     'name': p['port_name'],
                     'desc': p['description'],
-                    'role': auto_role,
+                    'role': p['port_role'],
                     'link': p['link_status'],
                 }
             )
         db.session.commit()
-        results[host] = len(ports)
+        for port_name, old_role, new_role in changed:
+            logger.info("Port role corrected from switch config: %s %s %s -> %s",
+                        host, port_name, old_role, new_role)
+        results[host] = {'ports': len(ports), 'changed': changed}
 
     return results
 
@@ -722,12 +845,17 @@ def _build_port_config(port_name: str, role: str, description: str = '', switch_
         ])
         body.extend(inter_cmds)
 
+    else:
+        # Unclassified: nothing follows the undo block, which ends in system
+        # view. Re-enter the interface so the closing quit/quit reaches user
+        # view and 'save force' runs, instead of the second quit logging out.
+        body.append(f'interface {expanded}')
+
     if desc:
         body.extend([
             f'interface {expanded}',
             f'description {desc}',
         ])
-    # unknown role → just apply the common undos + description (if any)
     return '\n'.join(head + body + ['quit', 'quit', 'save force'])
 
     
@@ -830,11 +958,18 @@ def list_switch_ports():
 @permission_required('manage_switch_ports')
 def refresh():
     results = refresh_switch_ports()
+    labels = port_roles_for_ui()
     for host, result in results.items():
-        if isinstance(result, int):
-            flash(f"{host}: discovered {result} ports", 'success')
-        else:
+        if isinstance(result, str):
             flash(f"{host}: {result}", 'warning')
+            continue
+        flash(f"{host}: discovered {result['ports']} ports", 'success')
+        if result['changed']:
+            corrections = ', '.join(
+                f"{port} {labels.get(old, old)} → {labels.get(new, new)}"
+                for port, old, new in result['changed']
+            )
+            flash(f"{host}: roles updated to match the switch: {corrections}", 'warning')
     return redirect(url_for('admin.switch_ports.list_switch_ports'))
 
 
@@ -938,6 +1073,39 @@ def _canonical_description(role: str, existing_desc: str = '') -> str:
     return canonical.get(role) or existing_desc or ''
 
 
+def _config_saved(output) -> bool:
+    """True when a push transcript shows the switch confirming 'save force'."""
+    return bool(re.search(r'saved the current configuration\b.*successfully',
+                          output or '', re.IGNORECASE))
+
+
+def _push_outcome(host: str, role: str, existing_desc: str, pushed, actual) -> tuple:
+    """(db_role, db_description, error) for one port after a role push.
+
+    ``actual`` is the port's (role, description) read back from the switch, or
+    None when it could not be read. The DB follows the switch, so a push the
+    switch rejected or that was cut short is never recorded as applied.
+    db_role is None when the port's state is not known and its row must stay
+    as it is.
+    """
+    wired_vlan_id = parse_wired_vlan_role(role)
+    expected = role if wired_vlan_id is None else wired_vlan_role_key(wired_vlan_id)
+    saved = _config_saved(pushed)
+    if actual is None:
+        if pushed is None:
+            return None, None, f'SSH to {host} failed or timed out'
+        if not saved:
+            return None, None, 'Could not confirm the change on the switch. Use Refresh ports.'
+        return expected, _canonical_description(role, existing_desc), None
+    actual_role, actual_desc = actual
+    if actual_role != expected:
+        label = port_roles_for_ui().get(actual_role, actual_role)
+        return actual_role, actual_desc, f'The switch did not apply this role. The port is: {label}'
+    if not saved:
+        return actual_role, actual_desc, 'Role applied, but the switch did not confirm save force'
+    return actual_role, actual_desc, None
+
+
 def _interface_block(port_name: str, role: str, description: str = '', switch_host: str | None = None) -> str:
     """Interface commands for one port, without the system-view / save wrapper."""
     lines = _build_port_config(port_name, role, description, switch_host=switch_host).splitlines()
@@ -1020,34 +1188,40 @@ def update_batch():
             ]
             cmds = '\n'.join(['system-view', *blocks, 'quit', 'save force'])
             pushed = run_switch_command(host, cmds, timeout=180)
+            # Read the ports back even when the push failed: a timed-out
+            # session may still have changed them, and the DB follows the switch.
+            states = _read_port_states(host, [item['port'] for item in chunk])
             for item in chunk:
-                if pushed is None:
+                db_role, new_desc, error = _push_outcome(
+                    host, item['role'], item['existing_desc'], pushed, states.get(item['port']))
+                if db_role is not None:
+                    sets = ['port_role = :role', 'port_description = :desc', 'last_updated = NOW()']
+                    params = {'role': db_role, 'desc': new_desc, 'host': host, 'name': item['port']}
+                    if not error and item.get('notes') is not None:
+                        sets.append('notes = :notes')
+                        params['notes'] = item['notes']
+                    db.session.execute(
+                        text(f"""
+                            UPDATE switch_ports
+                            SET {', '.join(sets)}
+                            WHERE switch_host = :host AND port_name = :name
+                        """),
+                        params,
+                    )
+                if error:
                     results.append({
                         'host': host, 'port': item['port'], 'role': item['role'],
-                        'success': False, 'error': f'SSH to {host} failed or timed out',
+                        'success': False, 'error': error,
                     })
+                    logger.warning("Role push %s %s role=%s failed: %s",
+                                   host, item['port'], item['role'], error)
                     continue
-                new_desc = _canonical_description(item['role'], item['existing_desc'])
-                sets = ['port_role = :role', 'port_description = :desc', 'last_updated = NOW()']
-                params = {'role': item['role'], 'desc': new_desc, 'host': host, 'name': item['port']}
-                if item.get('notes') is not None:
-                    sets.append('notes = :notes')
-                    params['notes'] = item['notes']
-                db.session.execute(
-                    text(f"""
-                        UPDATE switch_ports
-                        SET {', '.join(sets)}
-                        WHERE switch_host = :host AND port_name = :name
-                    """),
-                    params,
-                )
                 results.append({
                     'host': host, 'port': item['port'], 'role': item['role'],
                     'success': True, 'description': new_desc, 'notes': item.get('notes'),
                 })
                 logger.info("Admin set %s %s role=%s (batch chunk)", host, item['port'], item['role'])
-            if pushed is not None:
-                db.session.commit()
+            db.session.commit()
 
         # Notes-only updates (no role change) — no SSH needed
         for item in notes_only:
@@ -1119,29 +1293,20 @@ def update_single():
 
     cmds = _build_port_config(port_name, role, existing_desc, switch_host=host)
     result = run_switch_command(host, cmds)
-    if result is None:
-        return jsonify({'success': False, 'error': f'SSH to {host} failed'})
-
-    _CANONICAL_DESC = {
-        'ap': 'Uplink to UniFi AP', 'cheapap': 'Cheap AP',
-        'migration_ap': 'Migration AP (VLAN 2 native)',
-        'wired': 'wired port',
-        'pi': 'TRUNK-TO-PI-Kea', 'inter_switch': 'Inter-switch link',
-        'uplink_udm': 'TRUNK-TO-UDM',
-    }
-    wired_vlan_id = parse_wired_vlan_role(role)
-    if wired_vlan_id is not None:
-        _CANONICAL_DESC[role] = wired_vlan_description(wired_vlan_id)
-    new_desc = _CANONICAL_DESC.get(role) or existing_desc or ''
-
-    db.session.execute(
-        text("""
-            UPDATE switch_ports
-            SET port_role = :role, port_description = :desc, last_updated = NOW()
-            WHERE switch_host = :host AND port_name = :name
-        """),
-        {'role': role, 'desc': new_desc, 'host': host, 'name': port_name}
-    )
-    db.session.commit()
+    actual = _read_port_states(host, [port_name]).get(port_name)
+    db_role, new_desc, error = _push_outcome(host, role, existing_desc or '', result, actual)
+    if db_role is not None:
+        db.session.execute(
+            text("""
+                UPDATE switch_ports
+                SET port_role = :role, port_description = :desc, last_updated = NOW()
+                WHERE switch_host = :host AND port_name = :name
+            """),
+            {'role': db_role, 'desc': new_desc, 'host': host, 'name': port_name}
+        )
+        db.session.commit()
+    if error:
+        logger.warning("Role push %s %s role=%s failed: %s", host, port_name, role, error)
+        return jsonify({'success': False, 'error': error})
     logger.info("Admin set %s %s → %s", host, port_name, role)
     return jsonify({'success': True, 'description': new_desc, 'role': role, })
