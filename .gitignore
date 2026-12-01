@@ -98,6 +98,7 @@ pihole/etc-pihole/pihole.toml
 watchdog/state.json
 scripts/scriptdata/hp5130-policy.json
 scripts/scriptdata/hp5130-current-config.json
+captive-portal/firmware-state/
 # Session data
 sessions/
 **/sessions/

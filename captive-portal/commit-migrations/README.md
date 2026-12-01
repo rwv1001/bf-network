@@ -181,7 +181,8 @@ include `d0c8f28.json` in the new commit.
 The new firmware UI **never automatically executes** these commands. As each
 commit is checked out successfully (after any database migration completes),
 the updater appends its instructions to an atomic JSON file at
-`captive-portal/data/firmware-post-update-notices.json` in the mounted repo.
+`captive-portal/firmware-state/firmware-post-update-notices.json` in the mounted repo
+(a directory the web container creates itself; it is not in git).
 The Firmware Management page displays all unacknowledged notices, grouped by
 commit and in upgrade order, even after a page reload or web container rebuild.
 Only clicking the administrator's acknowledgement button removes a notice from

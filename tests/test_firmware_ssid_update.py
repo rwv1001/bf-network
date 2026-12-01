@@ -67,6 +67,28 @@ class FirmwareNoticeTests(TestCase):
         self.assertEqual(self.mod.pending_notices(), [])
         self.assertFalse(self.mod.record_step('update','aaaaaaa','bbbbbbb', {'post_update': {'commands':['true']}}))
 
+    def test_store_does_not_need_the_docker_owned_data_directory(self):
+        # Docker creates captive-portal/data (parent of the Postgres bind
+        # mount) owned by root, so the web user cannot create files in it.
+        if os.geteuid() == 0:
+            self.skipTest('root can write to a read-only directory')
+        data = Path(self.tmp.name) / 'captive-portal' / 'data'
+        data.mkdir(parents=True)
+        data.chmod(0o555)
+        try:
+            self.assertTrue(self.mod.record_fallback('update', 'aaaaaaa', 'bbbbbbb', ['.']))
+            self.assertEqual(len(load_notices().pending_notices()), 1)
+        finally:
+            data.chmod(0o755)
+
+    def test_notices_saved_at_the_old_location_are_carried_over(self):
+        old = Path(self.tmp.name) / 'captive-portal' / 'data' / 'firmware-post-update-notices.json'
+        old.parent.mkdir(parents=True)
+        old.write_text(json.dumps([{'id': 'update:a:b', 'commands': ['true'], 'completed_at': None}]))
+        self.assertEqual([n['id'] for n in self.mod.pending_notices()], ['update:a:b'])
+        self.assertEqual(self.mod.acknowledge_notices(['update:a:b']), 1)
+        self.assertEqual(load_notices().pending_notices(), [])
+
     def test_missing_commands_and_fallback(self):
         self.assertFalse(self.mod.record_step('update','aaaaaaa','bbbbbbb', {}))
         self.assertEqual(self.mod.pending_notices(), [])

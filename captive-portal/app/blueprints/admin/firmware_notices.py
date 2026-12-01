@@ -1,7 +1,13 @@
 """Persistent, non-executing post-firmware-update instructions.
 
-The state file is within the repo's bind-mounted data directory, not a Flask
-session: SSE responses and web-container image rebuilds cannot lose notices.
+The state file is in the bind-mounted repo checkout, not a Flask session: SSE
+responses and web-container image rebuilds cannot lose notices.
+
+It is NOT kept in captive-portal/data/. That directory is the parent of the
+Postgres bind mount, so Docker creates it owned by root and the web user
+cannot create files in it. captive-portal/firmware-state/ is created here by
+the web user, in a checkout it must already be able to write (the updater
+runs git in it).
 """
 import fcntl
 import json
@@ -10,9 +16,25 @@ import tempfile
 from datetime import datetime, timezone
 
 
+_FILENAME = 'firmware-post-update-notices.json'
+
+
 def _path():
-    return os.path.join(os.environ['GIT_REPO_DIR'], 'captive-portal', 'data',
-                        'firmware-post-update-notices.json')
+    return os.path.join(os.environ['GIT_REPO_DIR'], 'captive-portal',
+                        'firmware-state', _FILENAME)
+
+
+def _legacy_path():
+    """Where the file lived before; only writable on hosts where data/ is not root-owned."""
+    return os.path.join(os.environ['GIT_REPO_DIR'], 'captive-portal', 'data', _FILENAME)
+
+
+def _load(path):
+    with open(path, encoding='utf-8') as handle:
+        items = json.load(handle)
+    if not isinstance(items, list):
+        raise ValueError('Invalid firmware instructions state')
+    return items
 
 
 def _locked_store(operation, callback):
@@ -22,12 +44,14 @@ def _locked_store(operation, callback):
     with open(lock_path, 'a+') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            with open(path, encoding='utf-8') as handle:
-                items = json.load(handle)
-                if not isinstance(items, list):
-                    raise ValueError('Invalid firmware instructions state')
+            items = _load(path)
         except FileNotFoundError:
-            items = []
+            # Carry over notices saved at the old location; the next write
+            # stores them here.
+            try:
+                items = _load(_legacy_path())
+            except OSError:
+                items = []
         # Malformed files are NOT silently replaced: instructions must not be lost.
         result = callback(items)
         if operation == 'write':
