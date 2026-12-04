@@ -551,7 +551,15 @@ def import_device_from_central(mac_address: str, central_data: dict) -> Optional
         )
         app_db.session.add(ownership)
 
-    device.ownership_validated = True
+    # A registration made here that its owner has not accepted yet stays
+    # unvalidated: a replication push is not the owner's confirmation, and the
+    # device would otherwise sign in as that user until the deadline.
+    awaiting_acceptance = bool(
+        existing_ownership and device.confirmation_deadline
+        and not device.confirmation_confirmed_at
+    )
+    if not awaiting_acceptance:
+        device.ownership_validated = True
 
     # Wired cross-site: trigger port bounce if on wrong VLAN
     # If the device is already plugged in here it sits on VLAN 250

@@ -282,9 +282,15 @@ def _calling_mac():
 
 
 def _portal_session_user():
-    """User from the password-login session, else from the calling device."""
+    """User who signed in with their password, else the validated owner of the calling device.
+
+    The session carries only a password sign-in. Identity taken from the
+    device is looked up again on every request: it ends when the device is
+    unregistered or changes owner, and a cookie issued to a device whose
+    ownership was never validated is worth nothing.
+    """
     portal_user_id = session.get('portal_user_id')
-    if portal_user_id:
+    if portal_user_id and session.get('portal_auth') == 'local_password':
         user = User.query.get(portal_user_id)
         if user:
             return user
@@ -292,8 +298,11 @@ def _portal_session_user():
         user, _device = current_user_from_device()
     except Exception:
         user = None
+    session.pop('portal_auth', None)
     if user:
         session['portal_user_id'] = user.id
+    else:
+        session.pop('portal_user_id', None)
     return user
 
 
@@ -666,6 +675,13 @@ def _access_enforcement_cleared(mac_address: str) -> bool:
         return False
 
 
+def _user_home_url(device):
+    """Link to the home page, offered only to a device that will be let in (see _portal_session_user)."""
+    if not device.ownership_validated:
+        return None
+    return build_portal_url(url_for('portal.user_home'))
+
+
 @portal_bp.route('/api/device-status')
 @limiter.exempt
 def api_device_status():
@@ -685,10 +701,14 @@ def api_device_status():
 
     device = Device.query.filter_by(mac_address=mac_address).first()
     ownership = get_active_ownership(mac_address) if device else None
+    # No owner yet: answer for a registration this browser left at its password step
+    status_user = None
+    if device:
+        status_user = device.user if ownership else _inflight_registration_user(mac_address)
 
     logger.debug(f"Device found: {bool(device)}, Ownership found: {bool(ownership)}")
 
-    if not device or not ownership:
+    if not device or not (ownership or status_user):
         logger.debug(f"/api/device-status: Device or ownership missing for MAC {mac_address}")
         return jsonify({'status': 'unregistered'}), 200
 
@@ -714,14 +734,17 @@ def api_device_status():
                 'message': 'Waiting for Microsoft sign-in to finish.',
                 'selected_vlan': selected_vlan,
             })
-        if device.user and not device.user.has_network_password:
-            _hydrate_user_from_central(device.user.email, device.user)
+        if status_user and not status_user.has_network_password:
+            _hydrate_user_from_central(status_user.email, status_user)
         logger.debug(f"Device {mac_address} requires password")
         return jsonify({
             'status': 'need_password',
-            'has_password': device.user.has_network_password if device.user else False,
+            'has_password': status_user.has_network_password if status_user else False,
             'selected_vlan': selected_vlan,
         })
+
+    if not ownership:
+        return jsonify({'status': 'unregistered'}), 200
 
     assigned_vlan = device.assigned_vlan
 
@@ -747,7 +770,7 @@ def api_device_status():
         resp_data = {
             'status': 'accessible' if verified else 'pending',
             'access_verified': verified,
-            'user_home_url': build_portal_url(url_for('portal.user_home')) if verified else None,
+            'user_home_url': _user_home_url(device) if verified else None,
             'ownership_validated': bool(device.ownership_validated),
         }
         if not device.ownership_validated:
@@ -798,7 +821,7 @@ def api_device_status():
             resp_data = {
                 'status': 'accessible' if verified else 'pending',
                 'access_verified': verified,
-                'user_home_url': build_portal_url(url_for('portal.user_home')) if verified else None,
+                'user_home_url': _user_home_url(device) if verified else None,
                 'ownership_validated': bool(device.ownership_validated),
             }
             if not device.ownership_validated:
@@ -841,7 +864,13 @@ def registration_status():
     device = normalize_device_status(device)
     device = enforce_wifi_confirmation(device)
 
-    if device and not get_active_ownership(mac_address):
+    ownership = get_active_ownership(mac_address) if device else None
+    # No owner yet: answer for a registration this browser left at its password step
+    status_user = None
+    if device:
+        status_user = device.user if ownership else _inflight_registration_user(mac_address)
+
+    if device and not (ownership or status_user):
         if device.internet_blocked:
             payload = {'status': 'blocked', 'message': 'Your device has been blocked.'}
             if device.user and device.user.blocked:
@@ -896,11 +925,11 @@ def registration_status():
             resp.headers['Access-Control-Allow-Origin'] = '*'
             return resp
         if _pw_req and not device.ownership_validated:
-            if device.user and not device.user.has_network_password:
-                _hydrate_user_from_central(device.user.email, device.user)
-            _has_pwd = device.user.has_network_password if device.user else False
+            if status_user and not status_user.has_network_password:
+                _hydrate_user_from_central(status_user.email, status_user)
+            _has_pwd = status_user.has_network_password if status_user else False
             from domain_auth import get_provider_for_email
-            _email = device.user.email if device.user else ''
+            _email = status_user.email if status_user else ''
             _provider = get_provider_for_email(_email) if _email else None
             _auth = {
                 'domain_auth_available': bool(_provider),
@@ -921,6 +950,11 @@ def registration_status():
                 })
             pw_resp.headers['Access-Control-Allow-Origin'] = '*'
             return pw_resp
+
+        if not ownership:
+            resp = jsonify({'status': 'unregistered', 'message': 'Not registered'})
+            resp.headers['Access-Control-Allow-Origin'] = '*'
+            return resp
 
         if (device.registration_status == 'registered' and not network_mismatch
                 and current_ip and trusted_mac):
@@ -1055,6 +1089,26 @@ def _reassignment_intent(mac_address, detected_vlan):
     return intent
 
 
+# A registration waiting at its password step has no ownership row yet (the
+# device is not this user's until the password is proved). The browser that
+# started it is remembered here so the status polls can still prompt for the
+# right user's password and notice when a new one has been set.
+_INFLIGHT_REGISTRATION_KEY = 'portal_registration'
+_INFLIGHT_FORM_FIELDS = ('email', 'first_name', 'last_name', 'phone_number', 'device_type')
+
+
+def _inflight_registration(mac_address):
+    intent = session.get(_INFLIGHT_REGISTRATION_KEY)
+    if not isinstance(intent, dict) or not mac_address or intent.get('mac') != mac_address:
+        return None
+    return intent
+
+
+def _inflight_registration_user(mac_address):
+    email = (_inflight_registration(mac_address) or {}).get('email')
+    return User.query.filter_by(email=email).first() if email else None
+
+
 # ---------------------------------------------------------------------------
 # Registration (spec 4b)
 # ---------------------------------------------------------------------------
@@ -1149,12 +1203,19 @@ def register():
                     wired_vlan_required=False,
                     wired_vlan_options=wired_vlan_options,
                     detected_vlan=detected_vlan,
-                    user_home_url=build_portal_url(url_for('portal.user_home')),
+                    user_home_url=_user_home_url(device),
                 )
             # Pending / unvalidated device: fall through to the normal
             # registration form so authentication and approval must complete.
 
     prefill = _build_prefill_from_request()
+    if request.method == 'GET' and not reassignment:
+        # Page reopened at the password step. The password prompt and its
+        # "forgot password" link submit this form while it is hidden, so it
+        # has to hold what was entered before.
+        _resumed = _inflight_registration(mac_address) or {}
+        for _field in _INFLIGHT_FORM_FIELDS:
+            prefill[_field] = prefill.get(_field) or _resumed.get(_field) or ''
     if reassignment and request.method == 'GET':
         _ownership = get_active_ownership(mac_address)
         _owner = User.query.get(_ownership.user_id) if _ownership else None
@@ -1373,18 +1434,11 @@ def register():
             device.wired_target_vlan = wired_vlan_id
         db.session.commit()
 
-        # Ensure DeviceOwnership (spec Table 9)
+        # DeviceOwnership (spec Table 9) is opened by _take_ownership() below,
+        # only after the password step: until then anyone can type any email
+        # address, and an ownership row signs the device in as that user.
         active_ownership = get_active_ownership(mac_address)
-        if active_ownership and active_ownership.user_id != user.id:
-            close_ownership(mac_address, commit=True)
-            active_ownership = None
-        if not active_ownership:
-            # A fresh registration must not inherit validation from a prior owner/life
-            device.ownership_validated = None
-            device.confirmation_token = None
-            device.confirmation_confirmed_at = None
-            device.confirmation_deadline = None
-            open_ownership(mac_address, user.id, commit=True)
+        same_owner = bool(active_ownership and active_ownership.user_id == user.id)
 
         # One decision for blocked / password / approval / confirmation. The same
         # function drives the read-only /register/preview-outcome endpoint, so the
@@ -1395,15 +1449,31 @@ def register():
             selected_vlan=selected_vlan,
             effective_allowed=effective_allowed,
             vlan_requires_password=bool(selected_vlan and vlan_requires_password(selected_vlan)),
-            ownership_validated=bool(device.ownership_validated),
+            # Validation carries over only for the same owner
+            ownership_validated=bool(same_owner and device.ownership_validated),
             reassignment=bool(reassignment),
             user_blocked=bool(user.blocked),
             require_approval_every_device=bool(user.require_approval_every_device),
             password_approval_mode=user.network_password_approval_mode,
         )
 
+        def _take_ownership():
+            if same_owner:
+                return
+            if active_ownership:
+                close_ownership(mac_address, commit=False)
+            # A fresh registration must not inherit validation from a prior
+            # owner/life; a password proved in this request still counts.
+            if not decision.password_required:
+                device.ownership_validated = None
+            device.confirmation_token = None
+            device.confirmation_confirmed_at = None
+            device.confirmation_deadline = None
+            open_ownership(mac_address, user.id, commit=True)
+
         # Blocked-user check
         if decision.blocked:
+            _take_ownership()
             device.assigned_vlan = selected_vlan or detected_vlan
             set_internet_blocked(device, True, commit=True)
             _msg = 'The administrator has blocked you from connecting any devices to the internet.'
@@ -1413,6 +1483,11 @@ def register():
 
         # Password-required VLAN handling (spec 4b.ii.1)
         if decision.password_required:
+            session[_INFLIGHT_REGISTRATION_KEY] = {
+                'mac': mac_address, 'email': email,
+                'first_name': first_name, 'last_name': last_name,
+                'phone_number': phone_number, 'device_type': device_type,
+            }
             from domain_auth import get_provider_for_email, start_device_login, verify_domain_credentials
             provider = get_provider_for_email(email)
             auth_method = (request.form.get('auth_method') or '').strip().lower()
@@ -1423,7 +1498,10 @@ def register():
             }
 
             def _send_set_password_email():
-                if not user.network_password_set_token:
+                # An unused link from an earlier attempt may have expired
+                _expires = user.network_password_set_token_expires
+                if (not user.network_password_set_token
+                        or not _expires or _expires <= datetime.utcnow()):
                     user.network_password_set_token = secrets.token_urlsafe(32)
                     user.network_password_set_token_expires = (
                         datetime.utcnow() + timedelta(hours=24)
@@ -1593,6 +1671,10 @@ def register():
             else:
                 device.ownership_validated = True
                 db.session.commit()
+
+        # Every unfinished password step returned above.
+        session.pop(_INFLIGHT_REGISTRATION_KEY, None)
+        _take_ownership()
 
         # Approval check (spec steps 4/5): decided above by decide_registration_outcome()
         needs_approval = decision.needs_approval
@@ -2297,18 +2379,20 @@ def user_login():
         flash('Invalid email or password.', 'error')
         return render_template('user_login.html', prefill_email=email)
 
+    user, _device = current_user_from_device()
+    if user:
+        session['portal_user_id'] = user.id
+        session.pop('portal_auth', None)
+        return redirect(url_for('portal.user_home'))
     mac_address = get_client_mac()
-    if mac_address:
-        _dev = Device.query.filter_by(mac_address=mac_address).first()
-        if _dev:
-            _own = get_active_ownership(mac_address)
-            if _own and _own.user_id and _dev.ownership_validated:
-                _u = User.query.get(_own.user_id)
-                if _u:
-                    session['portal_user_id'] = _u.id
-                    session.pop('portal_auth', None)
-                    return redirect(url_for('portal.user_home'))
-    return render_template('user_login.html')
+    _dev = Device.query.filter_by(mac_address=mac_address).first() if mac_address else None
+    return render_template(
+        'user_login.html',
+        ownership_unconfirmed=bool(
+            _dev and _dev.registration_status == 'registered'
+            and not _dev.ownership_validated and get_active_ownership(mac_address)
+        ),
+    )
 
 @portal_bp.route('/logout')
 def logout():
@@ -2324,22 +2408,7 @@ def user_home():
         session.pop('portal_auth', None)
         flash('Device management is only available on the Blackfriars network.', 'error')
         return redirect(url_for('portal.user_login'))
-    portal_user_id = session.get('portal_user_id')
-    user = None
-    calling_device = None
-
-    if portal_user_id:
-        user = User.query.get(portal_user_id)
-
-    if not user:
-        mac_address = get_client_mac()
-        if mac_address:
-            calling_device = Device.query.filter_by(mac_address=mac_address).first()
-            if calling_device:
-                ownership = get_active_ownership(mac_address)
-                if ownership and ownership.user_id:
-                    user = User.query.get(ownership.user_id)
-
+    user = _portal_session_user()
     if not user:
         return redirect(url_for('portal.user_login'))
 
@@ -2573,7 +2642,6 @@ def user_home():
         user=user,
         owned_devices=owned_device_rows,
         unregistered_devices=unregistered_rows,
-        calling_device=calling_device,
         target_vlan_options=target_vlan_options,
         wired_unregistered_vlan=wired_unregistered_vlan,
         can_change_local_password=(
@@ -2757,9 +2825,10 @@ def adopt_devices():
     } for d in registered_devices]
 
     if not candidates:
+        # device is None for a password sign-in from a device that is not the user's own
         current_ssid = (
-            device.ssid or get_ssid_for_vlan(device.current_vlan) or 'current network'
-        )
+            (device.ssid or get_ssid_for_vlan(device.current_vlan)) if device else None
+        ) or 'current network'
         adoptable_ssids = [get_ssid_for_vlan(v) or f"VLAN {v}" for v in allowed_vlans]
         return render_template(
             'adopt_devices.html', user=user, devices=[],

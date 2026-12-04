@@ -369,8 +369,14 @@ def load_adoptable_leases(vlan_ids: set) -> list:
 
 def current_user_from_device():
     """
-    Return (user, device) for the device making the current request,
-    or (None, None) if the device is not registered.
+    Return (user, device) for the device making the current request, or
+    (None, None) unless the device is proof of who is using it.
+
+    An open ownership row is not that proof: on a network that needs no
+    password a device can be registered under anyone's e-mail address. The
+    ownership must have been validated (the owner accepted the device from the
+    confirmation e-mail or gave their password when registering it, or an
+    administrator assigned it).
     """
     from models import Device
     from core.device_utils import get_active_ownership
@@ -381,8 +387,7 @@ def current_user_from_device():
     device = Device.query.filter_by(mac_address=mac_address).first()
     if not device:
         return None, None
-    ownership = get_active_ownership(mac_address)
-    if not ownership and device.registration_status != 'registered':
+    if not device.ownership_validated or not get_active_ownership(mac_address):
         return None, None
     if not device.user or device.user.blocked or not device.user.is_active:
         return None, None

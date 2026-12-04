@@ -251,17 +251,23 @@ is merely offered.
 1. Identify the device from the request's source address.
 2. Create or update the `users` row (existing names and phone number are
    replaced only by non-empty values) and the `devices` row.
-3. If the device has a different current owner, close that ownership. Open an
-   ownership row for this user. A new owner starts with
-   `ownership_validated` cleared.
-4. Call `decide_registration_outcome()` with the selected VLAN (the VLAN the
+3. Call `decide_registration_outcome()` with the selected VLAN (the VLAN the
    device is on for Wi-Fi, the chosen VLAN for wired), the user's effective
    allowed VLANs, whether the VLAN requires a password, and whether ownership
-   is already validated.
-5. **Password step**, if required: the network password, or for an owned
+   is already validated (which only counts if this user is already the owner).
+4. **Password step**, if required: the network password, or for an owned
    e-mail domain the domain password (optionally with device-code MFA).
    Success sets `ownership_validated = true`. A user with no network password
-   is e-mailed a link to set one, and the page waits.
+   is e-mailed a link to set one, and the page waits. Until this step passes
+   nothing is recorded in `device_ownership`: the device stays unregistered,
+   and only the browser session remembers which user it was for and what was
+   entered. If the page is reopened in that browser the form is filled in
+   again, so the password prompt, its "forgot password" link and a "send the
+   link again" link still work; in any other browser the form starts empty.
+5. Take ownership: if the device has a different current owner, close that
+   ownership, then open an ownership row for this user. A new owner starts
+   with `ownership_validated` cleared unless the password step has just set
+   it.
 6. **Approval**, if required: a `registration_requests` row is created (any
    earlier pending request for the device is marked superseded) and the
    administrators are e-mailed a link to it. `assigned_vlan` stays null.
@@ -273,7 +279,8 @@ is merely offered.
 8. If ownership is not validated at that point, the e-mail carries **Accept**
    and **Reject** links and a deadline (`WIFI_CONFIRM_TIMEOUT_SEC`). Accepting
    sets `ownership_validated`; rejecting, or missing the deadline, unregisters
-   the device.
+   the device. Until it is accepted the device has internet access but does
+   not sign its owner in: the status page shows no link to the home page.
 
 The read-only `/register/preview-outcome` endpoint calls the same decision
 function, so the text shown before submission cannot drift from what happens.
@@ -314,7 +321,7 @@ port) is treated as wired.
 | `no_mac` | The request did not come from a leased address |
 | `unregistered` | No device row or no current owner: show the form |
 | `blocked` | `internet_blocked` is true |
-| `need_password` / `mfa_pending` | The VLAN requires a password and ownership is not validated; or a Microsoft sign-in is in progress |
+| `need_password` / `mfa_pending` | The VLAN requires a password and ownership is not validated (also for a device with no owner yet whose registration this browser left at the password step); or a Microsoft sign-in is in progress |
 | `pending_approval` | `assigned_vlan` is null: waiting for an administrator |
 | `wrong_vlan` | Assigned to another VLAN; the response names its SSID |
 | `accessible` | Released, and enforcement confirmed cleared |
@@ -384,6 +391,14 @@ ownership is validated) can edit their name and phone number, see and abandon
 their devices, and adopt unregistered devices. Changing the network password
 is offered only to a user who signed in with it.
 
+`portal.py: _portal_session_user()` decides who the user is for the home and
+adoption pages. An open ownership row is not enough: a device registered
+without a password, whose owner has not yet clicked **Accept**, is sent to
+`/login` for the password. Only a password sign-in is kept in the session;
+identity taken from the device is checked again on every request, so it ends
+when the device is unregistered or changes owner. A blocked or expired user is
+not signed in from their device.
+
 - A device on a VLAN in the user's effective adoption set can be adopted at
   once: ownership opened and validated, Kea reservation added, address
   released, and for a wired device a CoA to the chosen VLAN.
@@ -450,6 +465,10 @@ sequenceDiagram
   `reassign_device`, `unregister_device`.
 - On start-up a site pulls users and devices flagged for all sites from
   `/api/v1/bootstrap`.
+- bf-central does not store `ownership_validated`. An imported device is
+  marked validated, except one registered at this site that is still waiting
+  for its owner's **Accept**: that stays unvalidated until the owner accepts
+  it here.
 - During registration the portal looks the e-mail address up at
   `/api/v1/user/<email>` to pre-fill details and pick up the network password
   hash.

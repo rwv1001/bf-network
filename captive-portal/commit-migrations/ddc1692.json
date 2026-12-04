@@ -1,0 +1,14 @@
+{
+  "description": "Registration no longer records a device owner until the password step has passed. Closes the ownership rows left open by registrations that were abandoned at the password step (devices shown under Registered devices with status 'pending'). The user home and adoption pages now sign a device in as its owner only when ownership has been validated (Accept link, password step or administrator); a device still waiting for Accept is asked for the network password.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "commit-migrations/ddc1692-up.sh",
+    "down": null,
+    "verify_up": [],
+    "verify_down": []
+  },
+  "notes": "The affected devices move from Registered devices to Unregistered devices; they had no internet access. Their owners must register them again and complete the password step. Devices waiting for an administrator's decision are not touched. Nothing needs undoing on rollback."
+}

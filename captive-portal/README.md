@@ -57,6 +57,9 @@ polls, never for a decision.
 `/login`, `/user_home` and the adoption pages work **only from the site
 network**: the request must come from an address that Kea has leased. A device
 whose ownership has been validated is signed in as its owner automatically.
+A device registered without a password does not count until its owner has
+clicked **Accept** in the confirmation e-mail; until then it is asked for the
+network password like any other device.
 
 ### Registration
 

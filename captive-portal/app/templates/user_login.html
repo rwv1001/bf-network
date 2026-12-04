@@ -21,6 +21,14 @@
     the Blackfriars network. You can still set or reset your password from here.
 </p>
 {% else %}
+{% if ownership_unconfirmed %}
+<div class="alert alert-info" style="margin-bottom: 16px;">
+    This device is registered, but its ownership has not been confirmed yet, so it
+    cannot open the home page on its own. Use the <strong>Accept and Keep Access</strong>
+    link in the email sent to the registered address, or sign in below with your
+    network password.
+</div>
+{% endif %}
 <form method="POST" action="{{ url_for('portal.user_login') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 

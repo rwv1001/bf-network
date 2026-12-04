@@ -275,7 +275,6 @@ document.addEventListener('DOMContentLoaded', function() {
     const usagePolicyText = "{{ usage_policy_text|e }}";
     const portalUrl = "{{ portal_url|e }}";
     const portalPollUrl = "{{ portal_poll_url|e }}";
-    const portalBase = portalUrl ? portalUrl.replace(/\/$/, '') : window.location.origin;
 
     const pollBase = (() => {
         const preferred = portalPollUrl ? portalPollUrl.replace(/\/$/, '') : window.location.origin;
@@ -1075,6 +1074,43 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
+    // Page reopened while waiting for a password to be set: the first email
+    // may be lost or its link expired, so offer to send another.
+    function offerPasswordLinkResend() {
+        const emailField = form.querySelector('[name="email"]');
+        const emailVal = emailField ? emailField.value.trim() : '';
+        if (!emailVal) return;
+        const row = document.createElement('p');
+        row.style.margin = '10px 0 0 0';
+        row.style.fontSize = '0.9em';
+        const link = document.createElement('a');
+        link.href = '#';
+        link.style.color = '#0c5460';
+        link.textContent = 'Send the link again';
+        row.appendChild(link);
+        statusMessage.appendChild(row);
+        link.addEventListener('click', function(e) {
+            e.preventDefault();
+            const resendData = new FormData();
+            resendData.set('email', emailVal);
+            resendData.set('csrf_token', form.querySelector('[name="csrf_token"]').value);
+            row.textContent = 'Sending...';
+            fetch('{{ url_for("portal.forgot_network_password") }}', {
+                method: 'POST',
+                body: resendData,
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' }
+            })
+            .then(r => r.json().catch(() => ({})))
+            .then(d => {
+                row.textContent = d.status === 'ok'
+                    ? 'A new link has been sent. Please check your email.'
+                    : (d.message || 'Could not send the link. Please try again later.');
+            })
+            .catch(() => { row.textContent = 'Could not send the link. Please try again later.'; });
+        });
+    }
+
     function awaitingAdminAfterDomainSignIn() {
         return mfaFlowActive || passwordPromptSuppressed();
     }
@@ -1177,16 +1213,7 @@ document.addEventListener('DOMContentLoaded', function() {
                         pollInterval = null;
                     }
                     showStatus('You now have full internet access.', 'success');
-                    if (userHomeLink) {
-                        const url = data.user_home_url || (portalBase + '/user_home');
-                        const link = document.createElement('a');
-                        link.href = url;
-                        link.className = 'btn';
-                        link.style.display = 'inline-block';
-                        link.textContent = 'Go to your home page';
-                        userHomeLink.replaceChildren(link);
-                        userHomeLink.style.display = 'block';
-                    }
+                    showUserHomeLink(data.user_home_url);
                     if (data.ownership_validated === false) {
                         showConfirmWarning(data.confirm_timeout_text);
                     }
@@ -1254,6 +1281,19 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
+    // The server sends user_home_url only once ownership is validated; until
+    // then the home page would just turn the device away to the sign-in page.
+    function showUserHomeLink(url) {
+        if (!userHomeLink || !url) return;
+        const link = document.createElement('a');
+        link.href = url;
+        link.className = 'btn';
+        link.style.display = 'inline-block';
+        link.textContent = 'Go to your home page';
+        userHomeLink.replaceChildren(link);
+        userHomeLink.style.display = 'block';
+    }
+
     function showConfirmWarning(timeoutText) {
         const confirmWarning = document.getElementById('confirmWarning');
         if (!confirmWarning) return;
@@ -1280,6 +1320,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             confirmWarning.style.borderColor = '#c3e6cb';
                             confirmWarning.innerHTML = '&#10003; Access confirmed — thank you!';
                         }
+                        showUserHomeLink(data.user_home_url);
                     }
                 })
                 .catch(() => {});
@@ -1336,6 +1377,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 } else if (data.status === 'pending_password') {
                     showStatus(data.message || 'A network password is required. Please check your email for a link to set your password.', 'info');
                     form.style.display = 'none';
+                    offerPasswordLinkResend();
                     startPolling();
                 } else if (data.status === 'wrong_vlan') {
                     window.location.replace("{{ url_for('portal.wrong_vlan_page') }}");
