@@ -4,6 +4,7 @@ Admin — Switch Port Management (spec section 12 / CODEBASE section 8).
 Routes:
   GET  /admin/switch-ports                list all switch ports
   POST /admin/switch-ports/refresh        re-read ports, roles and descriptions from all switches
+  POST /admin/switch-ports/refresh-links  AJAX fast link-status refresh (display interface brief only)
   POST /admin/switch-ports/update         bulk role update + push to switch
   POST /admin/switch-ports/update-single  AJAX single-port role update
   POST /admin/switch-ports/update-batch   AJAX multi-port role update, one SSH save per switch
@@ -352,6 +353,42 @@ def _read_port_states(switch_host: str, port_names) -> dict:
     return states
 
 
+_INTERFACE_BRIEF_ROW_RE = re.compile(
+    r'^\s*((?:Ten-GigabitEthernet|GigabitEthernet|XGE|GE)'
+    r'\d+/\d+/\d+)\s+(UP|DOWN|ADM|ADMDOWN|STBY)\b',
+    re.IGNORECASE,
+)
+
+
+def _shorten_iface_name(name: str) -> str:
+    if name.startswith('GigabitEthernet'):
+        return 'GE' + name[len('GigabitEthernet'):]
+    if name.startswith('Ten-GigabitEthernet'):
+        return 'XGE' + name[len('Ten-GigabitEthernet'):]
+    return name
+
+
+def _normalize_link_status(raw: str) -> str:
+    state = (raw or 'UNKNOWN').strip().upper()
+    if state.startswith('ADM'):
+        return 'ADMDOWN'
+    if state.startswith('UP'):
+        return 'UP'
+    if 'DOWN' in state:
+        return 'DOWN'
+    return state[:10]
+
+
+def _parse_interface_brief(output: str) -> dict:
+    """Parse ``display interface brief`` into ``{short_port_name: link_status}``."""
+    links = {}
+    for line in (output or '').replace('\r', '').splitlines():
+        m = _INTERFACE_BRIEF_ROW_RE.match(line)
+        if m:
+            links[_shorten_iface_name(m.group(1))] = _normalize_link_status(m.group(2))
+    return links
+
+
 def _discover_switch_ports(switch_host: str) -> list:
     """Discover physical GE/XGE ports from a Comware 7 switch.
 
@@ -363,13 +400,6 @@ def _discover_switch_ports(switch_host: str) -> list:
     interface state probes. Each port's description and role then come from
     its running interface config. Discovery is read-only on the switch.
     """
-    def _shorten(name):
-        if name.startswith('GigabitEthernet'):
-            return 'GE' + name[len('GigabitEthernet'):]
-        if name.startswith('Ten-GigabitEthernet'):
-            return 'XGE' + name[len('Ten-GigabitEthernet'):]
-        return name
-
     def _expand(name):
         if name.startswith('XGE'):
             return 'Ten-GigabitEthernet' + name[3:]
@@ -378,19 +408,9 @@ def _discover_switch_ports(switch_host: str) -> list:
         return name
 
     def _iface_sort_key(name):
-        short = _shorten(name)
+        short = _shorten_iface_name(name)
         nums = tuple(int(x) for x in re.findall(r'\d+', short))
         return (1 if short.startswith('XGE') else 0, nums)
-
-    def _link_status(raw):
-        state = (raw or 'UNKNOWN').strip().upper()
-        if state.startswith('ADM'):
-            return 'ADMDOWN'
-        if state.startswith('UP'):
-            return 'UP'
-        if 'DOWN' in state:
-            return 'DOWN'
-        return state[:10]
 
     def _split_by_prompts(output):
         parts = re.split(r'<[A-Za-z][^>\n]{0,40}>', output or '')
@@ -406,16 +426,10 @@ def _discover_switch_ports(switch_host: str) -> list:
     # Comware normally abbreviates these as GE1/0/1 and XGE1/0/49.
     brief = run_switch_command(switch_host, 'display interface brief',
                                disable_paging=True) or ''
-    row = re.compile(
-        r'^\s*((?:Ten-GigabitEthernet|GigabitEthernet|XGE|GE)'
-        r'\d+/\d+/\d+)\s+(UP|DOWN|ADM|ADMDOWN|STBY)\b',
-        re.IGNORECASE,
-    )
-    existing = {}
-    for line in brief.replace('\r', '').splitlines():
-        m = row.match(line)
-        if m:
-            existing[_expand(m.group(1))] = _link_status(m.group(2))
+    existing = {
+        _expand(short_name): status
+        for short_name, status in _parse_interface_brief(brief).items()
+    }
 
     if not existing:
         # Fallback for a switch that rejects/truncates 'display interface brief'.
@@ -456,7 +470,7 @@ def _discover_switch_ports(switch_host: str) -> list:
             m = re.search(r'Current state:\s*(\S+(?:\s+\S+)?)',
                           section, re.IGNORECASE)
             if m:
-                existing[name] = _link_status(m.group(1))
+                existing[name] = _normalize_link_status(m.group(1))
 
     if not existing:
         logger.warning('No ports found via interface discovery on %s', switch_host)
@@ -477,7 +491,7 @@ def _discover_switch_ports(switch_host: str) -> list:
     for name in names:
         role, description = _port_state(configs[name])
         ports.append({
-            'port_name': _shorten(name),
+            'port_name': _shorten_iface_name(name),
             'link_status': existing[name],
             'description': description,
             'port_role': role,
@@ -547,6 +561,77 @@ def refresh_switch_ports() -> dict:
         results[host] = {'ports': len(ports), 'changed': changed}
 
     return results
+
+
+_LINK_POLL_ADVISORY_LOCK = 99003
+
+
+def refresh_switch_link_statuses(min_age_sec: int = 0) -> dict:
+    """Fast read-only poll of UP/DOWN link statuses across all switches.
+
+    Uses only ``display interface brief`` (one short SSH session per switch,
+    no full interface-config dump) and coordinates across Gunicorn workers via
+    a dedicated PostgreSQL advisory lock so concurrent polls coalesce.
+    """
+    switch_hosts = get_switch_hosts()
+    if not switch_hosts:
+        return {'refreshed': False, 'reason': 'no_switches', 'updated': {}}
+
+    with db.engine.connect() as lock_conn:
+        lock_acquired = lock_conn.execute(
+            text("SELECT pg_try_advisory_lock(:key)"),
+            {'key': _LINK_POLL_ADVISORY_LOCK},
+        ).scalar()
+        if not lock_acquired:
+            return {'refreshed': False, 'reason': 'locked', 'updated': {}}
+
+        try:
+            if min_age_sec > 0:
+                fresh_hosts = {
+                    row[0] for row in db.session.execute(
+                        text("""
+                            SELECT switch_host
+                            FROM switch_ports
+                            GROUP BY switch_host
+                            HAVING MAX(last_discovered) >= NOW() - make_interval(secs => :min_age)
+                        """),
+                        {'min_age': int(min_age_sec)},
+                    ).fetchall()
+                }
+                if all(host in fresh_hosts for host in switch_hosts):
+                    return {'refreshed': False, 'reason': 'fresh', 'updated': {}}
+
+            updated = {}
+            for host in switch_hosts:
+                brief = run_switch_command(
+                    host, 'display interface brief',
+                    disable_paging=True, timeout=30,
+                ) or ''
+                links = _parse_interface_brief(brief)
+                if not links:
+                    logger.warning("Fast link-status poll returned no ports for %s", host)
+                    continue
+                for short_name, status in links.items():
+                    db.session.execute(
+                        text("""
+                            UPDATE switch_ports
+                            SET link_status = :link,
+                                last_discovered = NOW()
+                            WHERE switch_host = :host AND port_name = :name
+                        """),
+                        {'host': host, 'name': short_name, 'link': status},
+                    )
+                db.session.commit()
+                updated[host] = len(links)
+            return {'refreshed': True, 'reason': 'ok', 'updated': updated}
+        finally:
+            try:
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {'key': _LINK_POLL_ADVISORY_LOCK},
+                )
+            except Exception:
+                pass
 
 
 def _get_locked_ports() -> dict:
@@ -971,6 +1056,42 @@ def refresh():
             )
             flash(f"{host}: roles updated to match the switch: {corrections}", 'warning')
     return redirect(url_for('admin.switch_ports.list_switch_ports'))
+
+
+@switch_ports_bp.route('/switch-ports/refresh-links', methods=['POST'])
+@login_required
+@permission_required('manage_switch_ports')
+def refresh_links():
+    """AJAX fast refresh of link UP/DOWN status (display interface brief only)."""
+    data = request.get_json(silent=True) or {}
+    force = bool(data.get('force'))
+    cooldown = 10 if force else int(os.getenv('SWITCH_LINK_REFRESH_COOLDOWN_SEC', '60'))
+    outcome = refresh_switch_link_statuses(min_age_sec=cooldown)
+
+    ports_by_host = {}
+    for host in get_switch_hosts():
+        rows = db.session.execute(
+            text("""
+                SELECT port_name, link_status, last_discovered
+                FROM switch_ports
+                WHERE switch_host = :host
+            """),
+            {'host': host},
+        ).fetchall()
+        ports_by_host[host] = {
+            r[0]: {
+                'link_status': r[1] or 'unknown',
+                'last_discovered': r[2].strftime('%d %b %H:%M') if r[2] else '—',
+            }
+            for r in rows
+        }
+
+    return jsonify({
+        'ok': True,
+        'refreshed': outcome.get('refreshed', False),
+        'reason': outcome.get('reason', ''),
+        'ports': ports_by_host,
+    })
 
 
 @switch_ports_bp.route('/switch-ports/update', methods=['POST'])

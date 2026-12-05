@@ -311,7 +311,44 @@ def startup_switch_discovery(app) -> None:
                     pass
 
     threading.Thread(target=_run, daemon=True).start()
-    
+
+
+def start_switch_link_status_sweeper(app) -> None:
+    """Periodically poll switch link UP/DOWN statuses (display interface brief only).
+
+    Uses a gentle default interval (5 minutes) and a DB advisory lock inside
+    refresh_switch_link_statuses so only one Gunicorn worker queries the
+    switches per interval. Set SWITCH_LINK_POLL_INTERVAL_SEC=0 to disable.
+    """
+    try:
+        interval = int(os.getenv('SWITCH_LINK_POLL_INTERVAL_SEC', '300'))
+    except ValueError:
+        interval = 300
+    if interval <= 0:
+        return
+
+    def _run():
+        # Stagger past startup_switch_discovery and across Gunicorn workers.
+        time.sleep(30 + (os.getpid() % 15))
+        while True:
+            try:
+                with app.app_context():
+                    from extensions import db
+                    from blueprints.admin.switch_ports import refresh_switch_link_statuses
+                    try:
+                        refresh_switch_link_statuses(min_age_sec=max(interval - 15, 30))
+                    finally:
+                        db.session.remove()
+            except Exception as exc:
+                logger.warning("Background switch link-status poll error: %s", exc)
+            time.sleep(interval)
+
+    threading.Thread(
+        target=_run,
+        daemon=True,
+        name='switch-link-status-sweep',
+    ).start()
+
 
 def startup_refresh_ap_poe(app) -> None:
     """On web container start, re-push all AP ports so PoE matches SWITCH_POE.

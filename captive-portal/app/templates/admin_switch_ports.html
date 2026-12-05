@@ -281,10 +281,14 @@
 
 <div class="page-header">
     <h2>Switch Port Roles</h2>
-    <form method="post" action="{{ url_for('admin.switch_ports.refresh') }}" style="display:inline;">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit" class="btn btn-warning">Refresh ports</button>
-    </form>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="linkRefreshStatus" style="font-size:12px;color:#6c757d;"></span>
+        <button type="button" id="refreshLinksBtn" class="btn btn-secondary" title="Fast link UP/DOWN refresh (display interface brief only)">Refresh links</button>
+        <form method="post" action="{{ url_for('admin.switch_ports.refresh') }}" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-warning" title="Full re-read of port roles, descriptions, and link status from all switches">Refresh ports</button>
+        </form>
+    </div>
 </div>
 <div class="update-ports-bar">
     <button type="button" id="updatePortsBtn" class="btn update-ports-btn" disabled>Update ports</button>
@@ -370,19 +374,19 @@
                        title="{{ port.notes or '' }}"
                        placeholder="Note">
             </td>
-            <td>
+            <td data-link-host="{{ host }}" data-link-port="{{ port.port_name }}">
                 {% if port.link_status == 'UP' %}
                     <span class="link-up">UP</span>
                 {% elif port.link_status == 'DOWN' %}
                     <span class="link-down">DOWN</span>
-                {% elif port.link_status == 'ADM' %}
+                {% elif port.link_status in ('ADM', 'ADMDOWN') %}
                     <span class="link-adm">ADM</span>
                 {% else %}
                     <span class="link-unknown">—</span>
                 {% endif %}
             </td>
             <td>
-                <span class="last-seen">
+                <span class="last-seen" data-seen-host="{{ host }}" data-seen-port="{{ port.port_name }}">
                     {% if port.last_discovered %}
                         {{ port.last_discovered.strftime('%d %b %H:%M') }}
                     {% else %}—{% endif %}
@@ -632,5 +636,59 @@ document.querySelectorAll('.role-group label').forEach(label => {
 });
 
 refreshUpdateButton();
+
+function renderLinkBadge(status) {
+    if (status === 'UP') return '<span class="link-up">UP</span>';
+    if (status === 'DOWN') return '<span class="link-down">DOWN</span>';
+    if (status === 'ADM' || status === 'ADMDOWN') return '<span class="link-adm">ADM</span>';
+    return '<span class="link-unknown">—</span>';
+}
+
+const refreshLinksBtn = document.getElementById('refreshLinksBtn');
+const linkRefreshStatus = document.getElementById('linkRefreshStatus');
+
+async function refreshLinkStatuses(force) {
+    if (!document.querySelector('[data-link-host]')) return;
+    if (refreshLinksBtn) refreshLinksBtn.disabled = true;
+    if (linkRefreshStatus) linkRefreshStatus.textContent = 'Updating link status…';
+    try {
+        const resp = await fetch('/admin/switch-ports/refresh-links', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({force: !!force}),
+        });
+        const data = await resp.json();
+        if (data && data.ok && data.ports) {
+            Object.entries(data.ports).forEach(([host, portMap]) => {
+                Object.entries(portMap).forEach(([portName, info]) => {
+                    const linkCell = document.querySelector(
+                        `td[data-link-host="${CSS.escape(host)}"][data-link-port="${CSS.escape(portName)}"]`
+                    );
+                    if (linkCell) linkCell.innerHTML = renderLinkBadge(info.link_status);
+                    const seenEl = document.querySelector(
+                        `span[data-seen-host="${CSS.escape(host)}"][data-seen-port="${CSS.escape(portName)}"]`
+                    );
+                    if (seenEl && info.last_discovered) seenEl.textContent = info.last_discovered;
+                });
+            });
+            if (linkRefreshStatus) {
+                linkRefreshStatus.textContent = data.refreshed
+                    ? 'Link status updated'
+                    : 'Link status up to date';
+            }
+        } else if (linkRefreshStatus) {
+            linkRefreshStatus.textContent = '';
+        }
+    } catch (e) {
+        if (linkRefreshStatus) linkRefreshStatus.textContent = '';
+    } finally {
+        if (refreshLinksBtn) refreshLinksBtn.disabled = false;
+    }
+}
+
+if (refreshLinksBtn) {
+    refreshLinksBtn.addEventListener('click', () => refreshLinkStatuses(true));
+}
+refreshLinkStatuses(false);
 </script>
 {% endblock %}

@@ -296,6 +296,7 @@ def create_app():
     # ── Background threads ────────────────────────────────────────────────────
     from core.sweepers import (
         start_ip_lease_sweeper,
+        start_switch_link_status_sweeper,
         start_wifi_confirmation_sweeper,
         startup_network_enforcement_baseline,
         startup_switch_discovery,
@@ -309,6 +310,7 @@ def create_app():
     from core.ap_ingress_acl import start_ap_ingress_acl_reconciler
     start_ap_ingress_acl_reconciler(app)
     startup_switch_discovery(app)
+    start_switch_link_status_sweeper(app)
     startup_refresh_ap_poe(app)
     startup_write_prefix_map(app)
     startup_dns_hijack_blocked_pools(app)

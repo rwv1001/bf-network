@@ -210,5 +210,124 @@ class PushOutcomeTests(TestCase):
         self.assertEqual(self.outcome('sw', 'wired', '', None, None)[:2], (None, None))
 
 
+class FastLinkStatusPollTests(TestCase):
+    BRIEF = """
+Brief information on interfaces in bridge mode:
+Link: ADM - administratively down; Stby - standby
+Interface            Link Speed   Duplex Type PVID Description
+GE1/0/1              UP   1000M   F(a)   H    250  wired port
+GigabitEthernet1/0/2 DOWN auto    A      H    250
+XGE1/0/49            UP   10G     F      T    2    Inter-switch link
+Ten-GigabitEthernet1/0/50 ADM auto A     A    1
+Vlan1                UP   --      --     --   --
+"""
+
+    def _load(self, **overrides):
+        bindings = {
+            'os': os,
+            're': re,
+            'text': lambda sql: sql,
+            'logger': SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
+            'get_switch_hosts': lambda: ['10.7.99.31'],
+            'run_switch_command': lambda *a, **kw: self.BRIEF,
+        }
+        bindings.update(overrides)
+        load_names(SWITCH_PORTS, {
+            '_INTERFACE_BRIEF_ROW_RE',
+            '_shorten_iface_name',
+            '_normalize_link_status',
+            '_parse_interface_brief',
+            '_LINK_POLL_ADVISORY_LOCK',
+            'refresh_switch_link_statuses',
+        }, bindings)
+        return bindings
+
+    def test_parse_interface_brief_normalizes_names_and_statuses(self):
+        b = self._load()
+        parsed = b['_parse_interface_brief'](self.BRIEF)
+        self.assertEqual(parsed, {
+            'GE1/0/1': 'UP',
+            'GE1/0/2': 'DOWN',
+            'XGE1/0/49': 'UP',
+            'XGE1/0/50': 'ADMDOWN',
+        })
+
+    def test_refresh_skips_when_advisory_lock_held(self):
+        ssh_calls = []
+
+        class FakeConn:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=None):
+                return SimpleNamespace(scalar=lambda: False)
+
+        fake_db = SimpleNamespace(
+            engine=SimpleNamespace(connect=lambda: FakeConn()),
+            session=SimpleNamespace(execute=lambda *a, **kw: None, commit=lambda: None),
+        )
+        b = self._load(
+            db=fake_db,
+            run_switch_command=lambda *a, **kw: ssh_calls.append(a) or self.BRIEF,
+        )
+        res = b['refresh_switch_link_statuses'](min_age_sec=60)
+        self.assertEqual(res, {'refreshed': False, 'reason': 'locked', 'updated': {}})
+        self.assertEqual(ssh_calls, [])
+
+    def test_refresh_skips_when_data_is_fresh_and_releases_lock(self):
+        lock_ops, ssh_calls = [], []
+
+        class FakeConn:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=None):
+                lock_ops.append(sql)
+                return SimpleNamespace(scalar=lambda: True)
+
+        fake_db = SimpleNamespace(
+            engine=SimpleNamespace(connect=lambda: FakeConn()),
+            session=SimpleNamespace(
+                execute=lambda sql, params=None: SimpleNamespace(fetchall=lambda: [('10.7.99.31',)]),
+                commit=lambda: None,
+            ),
+        )
+        b = self._load(
+            db=fake_db,
+            run_switch_command=lambda *a, **kw: ssh_calls.append(a) or self.BRIEF,
+        )
+        res = b['refresh_switch_link_statuses'](min_age_sec=60)
+        self.assertEqual(res, {'refreshed': False, 'reason': 'fresh', 'updated': {}})
+        self.assertEqual(ssh_calls, [])
+        self.assertEqual(len(lock_ops), 2)
+        self.assertIn('pg_advisory_unlock', lock_ops[1])
+
+    def test_refresh_updates_link_statuses_only_and_releases_lock(self):
+        lock_ops, updates, commits = [], [], []
+
+        class FakeConn:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=None):
+                lock_ops.append(sql)
+                return SimpleNamespace(scalar=lambda: True)
+
+        def fake_exec(sql, params=None):
+            if 'UPDATE switch_ports' in sql:
+                updates.append(params)
+                return SimpleNamespace()
+            return SimpleNamespace(fetchall=lambda: [])
+
+        fake_db = SimpleNamespace(
+            engine=SimpleNamespace(connect=lambda: FakeConn()),
+            session=SimpleNamespace(execute=fake_exec, commit=lambda: commits.append(1)),
+        )
+        b = self._load(db=fake_db)
+        res = b['refresh_switch_link_statuses'](min_age_sec=60)
+        self.assertTrue(res['refreshed'])
+        self.assertEqual(res['updated'], {'10.7.99.31': 4})
+        self.assertEqual(len(updates), 4)
+        self.assertEqual(len(commits), 1)
+        self.assertIn('pg_advisory_unlock', lock_ops[-1])
+
+
 if __name__ == '__main__':
     main()
