@@ -622,10 +622,16 @@ services:
     ports:
       - "514:514/udp"
       - "514:514/tcp"
+    environment:
+      SYSLOG_LOG_MAX_BYTES: ${SYSLOG_LOG_MAX_BYTES:-52428800}
+      SYSLOG_LOG_KEEP: ${SYSLOG_LOG_KEEP:-7}
+      SYSLOG_ROTATE_CHECK_INTERVAL: ${SYSLOG_ROTATE_CHECK_INTERVAL:-600}
     volumes:
       - ./syslog-container/logs:/var/log
       - ./syslog-container/rsyslog.conf:/etc/syslog-ng/syslog-ng.conf:ro
+      - ./syslog-container/entrypoint.sh:/bf-entrypoint.sh:ro
       - /etc/localtime:/etc/localtime:ro
+    entrypoint: ["/bf-entrypoint.sh"]
     cap_add:
       - SYSLOG
     logging:

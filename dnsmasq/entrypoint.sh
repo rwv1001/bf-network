@@ -73,5 +73,58 @@ log-queries
 log-facility=/var/log/dnsmasq-hijack.log
 EOF
 
+# Background size-based log rotation for /var/log/dnsmasq-hijack.log.
+# dnsmasq drops privileges to user 'dnsmasq' after startup, so the rotation
+# loop pre-creates the replacement file with dnsmasq:root ownership before
+# sending SIGUSR2 to PID 1 (dnsmasq) to reopen it.
+DNSMASQ_LOG_FILE="/var/log/dnsmasq-hijack.log"
+DNSMASQ_LOG_MAX_BYTES="${DNSMASQ_LOG_MAX_BYTES:-5242880}"
+DNSMASQ_LOG_KEEP="${DNSMASQ_LOG_KEEP:-5}"
+DNSMASQ_ROTATE_CHECK_INTERVAL="${DNSMASQ_ROTATE_CHECK_INTERVAL:-600}"
+
+rotate_dnsmasq_log() {
+  [ -f "$DNSMASQ_LOG_FILE" ] || return 0
+  sz=$(wc -c < "$DNSMASQ_LOG_FILE" 2>/dev/null || echo 0)
+  sz=$(printf '%s' "$sz" | tr -d '[:space:]')
+  case "$sz" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$sz" -gt "$DNSMASQ_LOG_MAX_BYTES" ] || return 0
+
+  keep="$DNSMASQ_LOG_KEEP"
+  case "$keep" in ''|*[!0-9]*) keep=5 ;; esac
+
+  if [ "$keep" -gt 0 ]; then
+    i="$keep"
+    while [ "$i" -ge 2 ]; do
+      prev=$((i - 1))
+      if [ -f "${DNSMASQ_LOG_FILE}.${prev}.gz" ]; then
+        mv -f "${DNSMASQ_LOG_FILE}.${prev}.gz" "${DNSMASQ_LOG_FILE}.${i}.gz" 2>/dev/null || true
+      fi
+      i="$prev"
+    done
+    mv -f "$DNSMASQ_LOG_FILE" "${DNSMASQ_LOG_FILE}.1"
+  else
+    rm -f "$DNSMASQ_LOG_FILE"
+  fi
+
+  : > "$DNSMASQ_LOG_FILE"
+  chown dnsmasq:root "$DNSMASQ_LOG_FILE" 2>/dev/null || true
+  chmod 0660 "$DNSMASQ_LOG_FILE" 2>/dev/null || true
+  kill -USR2 1 2>/dev/null || true
+
+  if [ "$keep" -gt 0 ] && [ -f "${DNSMASQ_LOG_FILE}.1" ]; then
+    sleep 1
+    gzip -f "${DNSMASQ_LOG_FILE}.1" 2>/dev/null || true
+  fi
+  echo "dnsmasq-rotate: rotated $DNSMASQ_LOG_FILE (was ${sz} bytes, keeping ${keep} archives)" >&2
+}
+
+(
+  sleep 10
+  while true; do
+    rotate_dnsmasq_log || true
+    sleep "$DNSMASQ_ROTATE_CHECK_INTERVAL"
+  done
+) &
+
 # Important: never add a wildcard domain-to-portal mapping here.
 exec dnsmasq -k --conf-file=/tmp/hijack.conf "$@"

@@ -38,6 +38,51 @@ MAC_COLON="$(printf '%s' "$MAC_HEX" | sed 's/\(..\)/\1:/g; s/:$//')"
 
 # Near the top, after MAC_COLON is set
 LOG_FILE="${PORT_LOOKUP_LOG:-/kea/logs/hp5130-port-lookup.log}"
+PORT_LOOKUP_LOG_MAX_BYTES="${PORT_LOOKUP_LOG_MAX_BYTES:-5242880}"
+PORT_LOOKUP_LOG_KEEP="${PORT_LOOKUP_LOG_KEEP:-4}"
+
+rotate_port_lookup_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    _sz=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+    _sz=$(printf '%s' "$_sz" | tr -d '[:space:]')
+    case "$_sz" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$_sz" -gt "$PORT_LOOKUP_LOG_MAX_BYTES" ] || return 0
+
+    _lock="${LOG_FILE}.rotate.lock"
+    # Clear stale lock older than 5 minutes
+    if [ -d "$_lock" ] && [ -n "$(find "$_lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then
+        rmdir "$_lock" 2>/dev/null || true
+    fi
+    mkdir "$_lock" 2>/dev/null || return 0
+
+    # Re-check size after acquiring lock
+    _sz=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+    _sz=$(printf '%s' "$_sz" | tr -d '[:space:]')
+    case "$_sz" in ''|*[!0-9]*) rmdir "$_lock" 2>/dev/null || true; return 0 ;; esac
+    if [ "$_sz" -gt "$PORT_LOOKUP_LOG_MAX_BYTES" ]; then
+        _keep="$PORT_LOOKUP_LOG_KEEP"
+        case "$_keep" in ''|*[!0-9]*) _keep=4 ;; esac
+        if [ "$_keep" -gt 0 ]; then
+            _i="$_keep"
+            while [ "$_i" -ge 2 ]; do
+                _prev=$((_i - 1))
+                [ -f "${LOG_FILE}.${_prev}.gz" ] && mv -f "${LOG_FILE}.${_prev}.gz" "${LOG_FILE}.${_i}.gz" 2>/dev/null || true
+                [ -f "${LOG_FILE}.${_prev}" ] && mv -f "${LOG_FILE}.${_prev}" "${LOG_FILE}.${_i}" 2>/dev/null || true
+                _i="$_prev"
+            done
+            mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+            if command -v gzip >/dev/null 2>&1 && [ -f "${LOG_FILE}.1" ]; then
+                gzip -f "${LOG_FILE}.1" 2>/dev/null || true
+            fi
+        else
+            rm -f "$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
+    rmdir "$_lock" 2>/dev/null || true
+}
+
+rotate_port_lookup_log
+
 log() {
     # timestamp + message; ignore failures if log dir missing
     printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE" 2>/dev/null || true
