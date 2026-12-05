@@ -397,7 +397,16 @@
 </div>
 
 <div class="section-container" id="switch-config-section" style="margin-top: 2rem;">
-    <h2>Current Switch Configuration (<code>display current-configuration</code>)</h2>
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+        <h2 style="margin:0;">Current Switch Configuration (<code>display current-configuration</code>)</h2>
+        <button type="button" id="switch-config-refresh-btn" style="padding:6px 14px; border:1px solid #ccc; border-radius:6px; background:#f8f9fa; cursor:pointer; font-size:13px;">
+            Refresh from switches
+        </button>
+    </div>
+    <div id="switch-config-status" style="margin-top:0.75rem; padding:10px 14px; border-radius:6px; font-size:13px; background:#e7f3ff; color:#0055aa; border:1px solid #b3d9ff; display:flex; align-items:center; gap:8px;">
+        <span id="switch-config-spinner" class="spinner" style="border-color:rgba(0,85,170,0.3); border-top-color:#0055aa;"></span>
+        <span id="switch-config-status-text">Checking switches for up-to-date configuration&#8230;</span>
+    </div>
     <div id="switch-config-content" style="margin-top: 1rem;">
         <p style="color: #888;">Loading switch configuration&#8230;</p>
     </div>
@@ -741,42 +750,155 @@ function onVvChange(cb) {
 <script>
     (function() {
         var container = document.getElementById('switch-config-content');
+        var statusBar = document.getElementById('switch-config-status');
+        var statusText = document.getElementById('switch-config-status-text');
+        var spinner = document.getElementById('switch-config-spinner');
+        var refreshBtn = document.getElementById('switch-config-refresh-btn');
         if (!container) return;
 
-        fetch('{{ url_for("admin.vlans.switch_current_config") }}', {credentials: 'same-origin'})
-            .then(function(r) {
-                if (!r.ok) throw new Error('Server error');
-                return r.json();
-            })
-            .then(function(data) {
-                var html = '';
-                for (var host in data) {
-                    if (!data.hasOwnProperty(host)) continue;
+        var initialCache = {{ cached_switch_config | tojson if cached_switch_config is defined else 'null' }};
+        var lastKnownTimestamp = initialCache && initialCache.fetched_at_display ? initialCache.fetched_at_display : null;
 
-                    var cfgText = (data[host] || '')
-                        .replace(/</g, '&lt;').replace(/>/g, '&gt;')
-                        .replace(/\r\n/g, '\n')
-                        // === IMPROVED: collapse blank lines and whitespace-only lines ===
-                        .replace(/\n[ \t]*\n/g, '\n')   // remove lines that are blank or only spaces/tabs
-                        .replace(/\n{3,}/g, '\n\n')     // safety: never more than one blank line
-                        .trim();
+        function setStatus(kind, message, busy) {
+            if (!statusBar || !statusText) return;
+            statusText.textContent = message;
+            if (spinner) spinner.classList.toggle('hidden', !busy);
+            if (refreshBtn) refreshBtn.disabled = !!busy;
+            if (kind === 'live') {
+                statusBar.style.background = '#e8f7ee';
+                statusBar.style.color = '#1d6a3a';
+                statusBar.style.borderColor = '#b7e4c7';
+            } else if (kind === 'cached') {
+                statusBar.style.background = '#fff8e1';
+                statusBar.style.color = '#7d5a00';
+                statusBar.style.borderColor = '#ffe082';
+            } else if (kind === 'error') {
+                statusBar.style.background = '#fdecea';
+                statusBar.style.color = '#a94442';
+                statusBar.style.borderColor = '#f5c6cb';
+            } else {
+                statusBar.style.background = '#e7f3ff';
+                statusBar.style.color = '#0055aa';
+                statusBar.style.borderColor = '#b3d9ff';
+            }
+        }
 
-                    html += '<h3 style="font-size:16px; margin:20px 0 10px; color:#333;">Switch ' + host + '</h3>';
-                    html += '<pre style="' +
-                        'background:#1e1e1e; color:#d4d4d4; font-family:Consolas,Menlo,monospace; ' +
-                        'font-size:12px; line-height:1.15; padding:1rem; border-radius:6px; ' +
-                        'overflow:auto; max-height:500px; white-space:pre; tab-size:2;">' +
-                        cfgText +
-                        '</pre>';
-                }
-                if (!html) {
-                    html = '<p style="color: #888;">No switch configuration available.</p>';
-                }
-                container.innerHTML = html;
-            })
-            .catch(function(err) {
-                container.innerHTML = '<p style="color: #d9534f;">Failed to load switch configuration (' + err.message + ').</p>';
-            });
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+        }
+
+        function renderConfigs(configs, errors) {
+            var html = '';
+            errors = errors || {};
+            for (var host in configs) {
+                if (!Object.prototype.hasOwnProperty.call(configs, host)) continue;
+
+                var cfgText = escapeHtml(configs[host] || '')
+                    .replace(/\r\n/g, '\n')
+                    .replace(/\n[ \t]*\n/g, '\n')
+                    .replace(/\n{3,}/g, '\n\n')
+                    .trim();
+
+                var errBadge = errors[host]
+                    ? ' <span style="font-size:12px; font-weight:normal; color:#a94442;">(' + escapeHtml(errors[host]) + ')</span>'
+                    : '';
+
+                html += '<h3 style="font-size:16px; margin:20px 0 10px; color:#333;">Switch ' + escapeHtml(host) + errBadge + '</h3>';
+                html += '<pre style="' +
+                    'background:#1e1e1e; color:#d4d4d4; font-family:Consolas,Menlo,monospace; ' +
+                    'font-size:12px; line-height:1.15; padding:1rem; border-radius:6px; ' +
+                    'overflow:auto; max-height:500px; white-space:pre; tab-size:2;">' +
+                    cfgText +
+                    '</pre>';
+            }
+            if (!html) {
+                html = '<p style="color: #888;">No switch configuration available.</p>';
+            }
+            container.innerHTML = html;
+        }
+
+        // Immediately render cached snapshot on page load if available
+        if (initialCache && initialCache.configs && Object.keys(initialCache.configs).length > 0) {
+            renderConfigs(initialCache.configs, initialCache.errors);
+            setStatus(
+                'cached',
+                'Showing cached switch configuration' +
+                    (lastKnownTimestamp ? ' (from ' + lastKnownTimestamp + ')' : '') +
+                    ' — checking switches for up-to-date data…',
+                true
+            );
+        } else {
+            setStatus('info', 'No cached configuration yet — fetching live configuration from switches…', true);
+        }
+
+        function fetchLiveConfig() {
+            if (lastKnownTimestamp) {
+                setStatus(
+                    'cached',
+                    'Showing cached switch configuration (from ' + lastKnownTimestamp + ') — checking switches for up-to-date data…',
+                    true
+                );
+            } else {
+                setStatus('info', 'Fetching live configuration from switches…', true);
+            }
+
+            fetch('{{ url_for("admin.vlans.switch_current_config") }}', {credentials: 'same-origin'})
+                .then(function(r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
+                .then(function(data) {
+                    var configs = (data && data.configs) ? data.configs : (data || {});
+                    var errors = (data && data.errors) ? data.errors : {};
+                    var ts = (data && data.fetched_at_display) ? data.fetched_at_display : null;
+                    var errHosts = Object.keys(errors);
+
+                    renderConfigs(configs, errors);
+
+                    if (errHosts.length === 0) {
+                        if (ts) lastKnownTimestamp = ts;
+                        setStatus(
+                            'live',
+                            'Up-to-date switch configuration — obtained at ' + (ts || 'just now') + '.',
+                            false
+                        );
+                    } else if (errHosts.length < Object.keys(configs).length) {
+                        if (ts) lastKnownTimestamp = ts;
+                        setStatus(
+                            'cached',
+                            'Updated at ' + (ts || 'just now') + ' — could not reach: ' + errHosts.join(', ') + ' (showing previous cached data where available).',
+                            false
+                        );
+                    } else {
+                        setStatus(
+                            'error',
+                            'Failed to reach switches (' + errHosts.join(', ') + ')' +
+                                (lastKnownTimestamp ? ' — still showing cached data from ' + lastKnownTimestamp + '.' : '.'),
+                            false
+                        );
+                    }
+                })
+                .catch(function(err) {
+                    if (lastKnownTimestamp) {
+                        setStatus(
+                            'error',
+                            'Live refresh failed (' + err.message + ') — still showing cached configuration from ' + lastKnownTimestamp + '.',
+                            false
+                        );
+                    } else {
+                        setStatus('error', 'Failed to load switch configuration (' + err.message + ').', false);
+                        container.innerHTML = '<p style="color: #d9534f;">Failed to load switch configuration (' + escapeHtml(err.message) + ').</p>';
+                    }
+                });
+        }
+
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', fetchLiveConfig);
+        }
+        fetchLiveConfig();
     })();
 </script>
 {% endblock %}

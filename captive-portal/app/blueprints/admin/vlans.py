@@ -15,6 +15,9 @@ import logging
 import os
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request, session, url_for
 from flask_login import login_required
@@ -575,6 +578,7 @@ def vlan_config():
         kea_config_json=kea_config_json,
         vlan_push_job_id=session.get('vlan_push_job_id'),
         switch_hosts=get_switch_hosts(),
+        cached_switch_config=_load_switch_config_cache(),
     )
 
 
@@ -626,19 +630,136 @@ def vlan_push_status():
 
 
 # ---------------------------------------------------------------------------
-# Switch current configuration API
+# Switch current configuration API (with persistent DB cache)
 # ---------------------------------------------------------------------------
+
+_SWITCH_CONFIG_CACHE_KEY = 'switch_current_config_cache'
+
+
+def _format_config_timestamp(iso_str: str | None) -> str | None:
+    """Format an ISO-8601 UTC timestamp in the configured display TIMEZONE."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        tz_name = os.getenv('TIMEZONE', 'Europe/London').strip() or 'Europe/London'
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo('Europe/London')
+        return dt.astimezone(tz).strftime('%d %b %Y %H:%M:%S %Z')
+    except Exception:
+        return iso_str
+
+
+def _load_switch_config_cache() -> dict | None:
+    """Load the last cached 'display current-configuration' snapshot from Setting."""
+    try:
+        raw = Setting.get_value(_SWITCH_CONFIG_CACHE_KEY)
+        if not raw:
+            return None
+        payload = json.loads(raw)
+        configs = payload.get('configs')
+        fetched_at = payload.get('fetched_at')
+        if not isinstance(configs, dict) or not configs:
+            return None
+        hosts = get_switch_hosts()
+        if hosts:
+            ordered = {h: configs[h] for h in hosts if h in configs}
+            for h, cfg in configs.items():
+                if h not in ordered:
+                    ordered[h] = cfg
+            configs = ordered
+        return {
+            'cached': True,
+            'fetched_at': fetched_at,
+            'fetched_at_display': _format_config_timestamp(fetched_at),
+            'configs': configs,
+            'errors': {},
+        }
+    except Exception as exc:
+        logger.warning("Failed to load switch config cache: %s", exc)
+        return None
+
+
+def _save_switch_config_cache(configs: dict, fetched_at_iso: str) -> None:
+    """Persist the latest switch configuration snapshot in Setting."""
+    try:
+        serialized = json.dumps({'fetched_at': fetched_at_iso, 'configs': configs})
+        setting = Setting.query.get(_SWITCH_CONFIG_CACHE_KEY)
+        if setting is None:
+            setting = Setting(key=_SWITCH_CONFIG_CACHE_KEY, value=serialized)
+            db.session.add(setting)
+        else:
+            setting.value = serialized
+        db.session.commit()
+    except Exception as exc:
+        logger.warning("Failed to save switch config cache: %s", exc)
+        db.session.rollback()
+
 
 @vlans_bp.route('/api/admin/switch-current-config')
 @login_required
 @permission_required('manage_vlans')
 def switch_current_config():
-    """Return the output of 'display current-configuration' from all configured HP5130 switches."""
-    from core.switch import get_switch_hosts, run_switch_command
+    """Return 'display current-configuration' from all HP5130 switches.
+
+    Supports ``?cached=1`` to return the cached snapshot immediately; otherwise
+    queries all switches in parallel, updates the persistent cache, and returns
+    the fresh output with its capture timestamp.
+    """
+    from core.switch import run_switch_command
+
+    if request.args.get('cached', '').strip().lower() in ('1', 'true', 'yes'):
+        cached = _load_switch_config_cache()
+        if cached:
+            return jsonify(cached)
+        return jsonify({
+            'cached': True,
+            'fetched_at': None,
+            'fetched_at_display': None,
+            'configs': {},
+            'errors': {},
+        })
 
     hosts = get_switch_hosts()
+    previous = _load_switch_config_cache() or {}
+    prev_configs = previous.get('configs') or {}
+
+    def _fetch_one(host):
+        return host, run_switch_command(host, 'display current-configuration', disable_paging=True)
+
+    live_outputs = {}
+    if hosts:
+        with ThreadPoolExecutor(max_workers=max(1, min(len(hosts), 4))) as pool:
+            for host, output in pool.map(_fetch_one, hosts):
+                live_outputs[host] = output
+
+    fetched_at = datetime.now(timezone.utc).isoformat()
     results = {}
+    cache_to_save = dict(prev_configs)
+    errors = {}
+    any_success = False
+
     for host in hosts:
-        output = run_switch_command(host, 'display current-configuration', disable_paging=True)
-        results[host] = output if output is not None else '# Failed to retrieve configuration from this switch.'
-    return jsonify(results)
+        output = live_outputs.get(host)
+        if output is not None:
+            results[host] = output
+            cache_to_save[host] = output
+            any_success = True
+        else:
+            errors[host] = 'Failed to retrieve configuration from this switch.'
+            results[host] = prev_configs.get(host) or '# Failed to retrieve configuration from this switch.'
+
+    if any_success:
+        _save_switch_config_cache(cache_to_save, fetched_at)
+
+    return jsonify({
+        'cached': False,
+        'fetched_at': fetched_at,
+        'fetched_at_display': _format_config_timestamp(fetched_at),
+        'configs': results,
+        'errors': errors,
+    })
