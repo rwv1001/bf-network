@@ -4091,9 +4091,9 @@ patch_repo_for_install() {
     pi_sudo "set -x; cd $q_repo && if [ -f docker-compose.yml ]; then sed -i \"s|WATCHDOG_PEER_SSH_KEY: /keys/id_rsa|WATCHDOG_PEER_SSH_KEY: \\\${SWITCH_KEY_PATH:-/keys/id_rsa}|g\" docker-compose.yml; fi"
     info "5"
 
-    # nat-parser (uid 1000) persists its log position under /state; docker would
-    # otherwise create the bind-mount dir as root and the position file never saves.
-    pi_sudo "cd $q_repo && mkdir -p captive-portal/data/nat-parser && chown 1000:1000 captive-portal/data/nat-parser || echo 'Skipping nat-parser data dir'"
+    # Portal services (uid 1000) write to these bind-mounted dirs; docker would
+    # otherwise create missing host dirs as root:root and writes would fail.
+    pi_sudo "cd $q_repo && mkdir -p captive-portal/data/nat-parser scripts/scriptdata shared/restart-queue && chown 1000:1000 captive-portal/data/nat-parser scripts/scriptdata shared/restart-queue || echo 'Skipping portal writable data dirs'"
 
     # peers.json in the repository carries the previous site's VLAN interfaces;
     # start empty so the reflector stays idle until the first VLAN-config save.
@@ -5421,8 +5421,8 @@ echo
 # GnuPG is needed before any other prompts so prior answers can be restored.
 install_gpg
 
-# Interactive menu when the user runs ./installer.sh with no CLI arguments.
-if [ -z "$RECOVERY_MODE" ] && [ "$#" -eq 0 ]; then
+# Interactive menu when the user just runs ./installer.sh with no recovery flags.
+if [ -z "$RECOVERY_MODE" ]; then
     echo
     echo "============================================================================"
     echo " bf-network installer"
@@ -5477,21 +5477,12 @@ if [ -z "$RECOVERY_MODE" ] && [ "$#" -eq 0 ]; then
             RECOVERY_MODE="new-site"
             read -r -p "Short code for the NEW site (e.g. oxf): " NEWSITE_CODE
             [ -n "$NEWSITE_CODE" ] || die "A site code is required."
-            if [ -z "$CONFIG_NAME" ] && [ -z "$RECOVERY_BUNDLE" ]; then
-                read -r -p "Source: path to a site backup bundle (.tar.gz.gpg), OR existing site config name (e.g. cam), OR Enter for default state: " _src
-                _src="${_src#\"}"; _src="${_src%\"}"; _src="${_src#\'}"; _src="${_src%\'}"
-                if [[ "$_src" == "~/"* ]]; then
-                    recovery_real_user
-                    _src="${REAL_HOME}/${_src#\~/}"
-                fi
-                if [ -n "$_src" ]; then
-                    if [ -f "$_src" ] || [[ "$_src" == *.tar.gz.gpg ]] || [[ "$_src" == */* ]]; then
-                        [ -f "$_src" ] || die "Backup file not found: $_src"
-                        RECOVERY_BUNDLE="$_src"
-                    else
-                        CONFIG_NAME="$_src"
-                    fi
-                fi
+            if [ -z "$CONFIG_NAME" ]; then
+                read -r -p "Source: installer config name of the EXISTING site (as used with --config; Enter for a backup bundle or the default state): " CONFIG_NAME
+            fi
+            if [ -z "$CONFIG_NAME" ]; then
+                read -r -p "Path to a site backup bundle to use as the source (Enter to use the default installer state): " RECOVERY_BUNDLE
+                [ -z "$RECOVERY_BUNDLE" ] || [ -f "$RECOVERY_BUNDLE" ] || die "Backup file not found: $RECOVERY_BUNDLE"
             fi
             read -r -p "Dry run only (show the plan, write nothing)? [y/N]: " _dry
             case "${_dry,,}" in y|yes) NEWSITE_DRY_RUN=1 ;; esac
@@ -5616,7 +5607,7 @@ if ! step_done "chosen_upstream_ip"; then
         if command -v nmap >/dev/null 2>&1; then
             echo "Scanning the network for used IPs..."
             NETWORK="$(first_three_octets "$CURRENT_SUBNET").0/24"
-            USED_IPS="$(timeout 15 nmap -sn -n --max-retries 1 --host-timeout 1s "$NETWORK" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
+            USED_IPS="$(nmap -sn "$NETWORK" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
 
             echo "Currently used IPs on the network:"
             echo "$USED_IPS" | sort -t . -k 4 -n || true
@@ -5952,17 +5943,13 @@ suggest_free_ips_on_subnet() {
 
     if is_yes "$do_scan" && command -v nmap >/dev/null 2>&1; then
         echo
-        if ! ip -4 route show "$network" 2>/dev/null | grep -q 'scope link'; then
-            echo "Skipping scan of ${network}: this machine has no local interface on that subnet."
+        echo "Scanning ${network} for used addresses..."
+        used="$(nmap -sn "$network" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
+        if [ -n "$used" ]; then
+            echo "Used IPs on ${network}:"
+            echo "$used" | sort -t . -k 4 -n
         else
-            echo "Scanning ${network} for used addresses..."
-            used="$(timeout 15 nmap -sn -n --max-retries 1 --host-timeout 1s "$network" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
-            if [ -n "$used" ]; then
-                echo "Used IPs on ${network}:"
-                echo "$used" | sort -t . -k 4 -n
-            else
-                echo "nmap returned no live hosts (this machine may not reach ${network})."
-            fi
+            echo "nmap returned no live hosts (this machine may not reach ${network})."
         fi
     elif is_yes "$do_scan"; then
         echo "nmap is not installed; suggesting unused last octets without a live scan."
@@ -6301,9 +6288,6 @@ declare -a ISP_SWITCH_PORT=()
 # =============================================================================
 
 info "External VLANs (managed by an upstream DHCP server)"
-echo "Do NOT count ISP uplink VLANs already entered above — they are handled separately."
-echo "Leave 0 unless you have extra non-ISP VLANs (e.g. a separate campus/corporate LAN)"
-echo "that should pass through the HP 5130 switches using another router's DHCP server."
 
 EXTERNAL_VLAN_LIST=()
 declare -A EXTERNAL_VLAN_CIDR=()    # vlan_id -> e.g. 192.168.40.0/24
@@ -6829,36 +6813,42 @@ Then re-run this installer."
 fi
 
 detect_vlan_parent_iface() {
-    pi_ssh 'bash -s' <<'REMOTE'
-set +e
-# token before @, drop VLAN subifs (name.number) and virtuals
+    pi_ssh "bash -s -- $(shell_quote "$1")" <<'REMOTE'
+set -o pipefail
+ssh_iface="$1"
+# Suggest an interface only when exactly one eligible wired NIC has carrier.
 ip -o link show | awk -F': ' '
-function base(n) {
-    sub(/@.*$/, "", n)
-    return n
-}
-$0 !~ /[<,]UP[,>]/ { next }
+$0 !~ /[<,]LOWER_UP[,>]/ { next }
 {
-    n = base($2)
+    n = $2
+    if (n ~ /@/) next
     if (n == "lo") next
     if (n ~ /^(wlan|wlp|wwan|wwp)/) next
     if (n ~ /^(docker|veth|br-|virbr|cni|flannel|tailscale|tun|tap|wg|zt|macvlan)/) next
     if (n ~ /\./) next
-    if (n ~ /@/) next
-    if (n ~ /^(eth|eno|ens|enp|enx)[0-9]/) {
-        print n
-        exit
-    }
+    if (n ~ /^(eth|eno|ens|enp|enx)[0-9]/) print n
 }
-'
+' | while IFS= read -r n; do
+    [ "$n" = "$ssh_iface" ] && continue
+    if [ -e "/sys/class/net/$n/device" ]; then
+        printf '%s\n' "$n"
+    fi
+done
 REMOTE
 }
-_detected="$(detect_vlan_parent_iface | tr -d '\r')"
-[ -n "$_detected" ] || _detected="eth0"
-
-prompt_default WAN_IFACE \
-    "Wired interface that will carry 802.1Q VLANs (not the Wi-Fi SSH NIC)" \
-    "$_detected"
+_ssh_iface="$(pi_ssh "ip -o -4 addr show to ${PI_WIFI_IP} | awk '{print \$2; exit}'" | tr -d '\r')"
+_detected="$(detect_vlan_parent_iface "${_ssh_iface:-}" | tr -d '\r')"
+echo "Target host interfaces:"
+pi_ssh "ip -br link show"
+if [ "$(printf '%s\n' "$_detected" | grep -c . || true)" -eq 1 ]; then
+    prompt_default WAN_IFACE \
+        "Wired interface that will carry 802.1Q VLANs (not the Wi-Fi SSH NIC)" \
+        "$_detected"
+else
+    echo "No unique connected wired interface detected. Connect the switch trunk and select its interface."
+    prompt_required WAN_IFACE \
+        "Wired interface that will carry 802.1Q VLANs (not the Wi-Fi SSH NIC)"
+fi
 
 _default_kind="ubuntu"
 case "$WAN_IFACE" in
@@ -6868,7 +6858,6 @@ prompt_default TARGET_HOST_KIND \
     "Target host type: pi (Raspberry Pi OS / dhcpcd) or ubuntu (Intel/AMD, NetworkManager)" \
     "$_default_kind"
 
-_ssh_iface="$(pi_ssh "ip -o -4 addr show to ${PI_WIFI_IP} | awk '{print \$2; exit}'" | tr -d '\r')"
 if [ -n "$_ssh_iface" ] && [ "$_ssh_iface" = "$WAN_IFACE" ]; then
     die "WAN_IFACE ($WAN_IFACE) is the same NIC as SSH ($PI_WIFI_IP / $_ssh_iface).
 Pick the other interface for VLANs so this installer cannot drop SSH."
@@ -8259,6 +8248,30 @@ cd $q_repo && docker compose down && docker compose build && docker compose up -
     apply_pihole_split_horizon_dns
 }
 
+verify_switch_port_discovery() {
+    local q_repo
+    q_repo="$(shell_quote "$PI_REPO_DIR")"
+    info "Checking switch port discovery from the portal"
+    if ! pi_sudo "cd $q_repo && docker compose exec -T web python -c '
+from blueprints.admin.switch_ports import _discover_switch_ports
+from core.switch import get_switch_hosts
+
+hosts = get_switch_hosts()
+if not hosts:
+    raise SystemExit(\"No switches configured for port discovery\")
+failed = []
+for host in hosts:
+    ports = _discover_switch_ports(host)
+    print(f\"{host}: {len(ports)} ports discovered\", flush=True)
+    if not ports:
+        failed.append(host)
+if failed:
+    raise SystemExit(\"Port discovery failed for: \" + \", \".join(failed))
+'"; then
+        die "Switch port discovery failed. Check that the switch trunk is connected to ${WAN_IFACE}, VLAN ${MANAGEMENT_VLAN} is reachable, and switch SSH works. Check docker compose logs web on the target, then rerun the installer."
+    fi
+}
+
 # =============================================================================
 # Pi server installation
 # =============================================================================
@@ -8277,6 +8290,7 @@ finalize_pi_isp_mdns_interfaces
 apply_pi_mgmt_default_route
 apply_pihole_split_horizon_dns
 restart_pi_compose_stack
+verify_switch_port_discovery
 
 # Keep a copy of the (encrypted) installer state on the server so that it is
 # inside the nightly backup bundle.
