@@ -282,7 +282,9 @@ the saved installer answers of an existing one (e.g. London).
 ```
 sudo ./installer.sh --config lon --new-site oxf --dry-run   # look first
 sudo ./installer.sh --config lon --new-site oxf
-# or with the installer state inside a London bundle:
+# or from a London site backup bundle (works even if the bundle has no
+# embedded installer-store/state/*.gpg — settings are reconstructed from
+# .env, switch configs and VLAN metadata without copying keys or secrets):
 sudo ./installer.sh --new-site oxf --from-backup bfbackup-site-<lon>-<date>.tar.gz.gpg
 # then, at the new site, the normal install:
 sudo ./installer.sh --config oxf

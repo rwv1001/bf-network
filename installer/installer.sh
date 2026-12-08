@@ -5421,8 +5421,8 @@ echo
 # GnuPG is needed before any other prompts so prior answers can be restored.
 install_gpg
 
-# Interactive menu when the user just runs ./installer.sh with no recovery flags.
-if [ -z "$RECOVERY_MODE" ]; then
+# Interactive menu when the user runs ./installer.sh with no CLI arguments.
+if [ -z "$RECOVERY_MODE" ] && [ "$#" -eq 0 ]; then
     echo
     echo "============================================================================"
     echo " bf-network installer"
@@ -5477,12 +5477,21 @@ if [ -z "$RECOVERY_MODE" ]; then
             RECOVERY_MODE="new-site"
             read -r -p "Short code for the NEW site (e.g. oxf): " NEWSITE_CODE
             [ -n "$NEWSITE_CODE" ] || die "A site code is required."
-            if [ -z "$CONFIG_NAME" ]; then
-                read -r -p "Source: installer config name of the EXISTING site (as used with --config; Enter for a backup bundle or the default state): " CONFIG_NAME
-            fi
-            if [ -z "$CONFIG_NAME" ]; then
-                read -r -p "Path to a site backup bundle to use as the source (Enter to use the default installer state): " RECOVERY_BUNDLE
-                [ -z "$RECOVERY_BUNDLE" ] || [ -f "$RECOVERY_BUNDLE" ] || die "Backup file not found: $RECOVERY_BUNDLE"
+            if [ -z "$CONFIG_NAME" ] && [ -z "$RECOVERY_BUNDLE" ]; then
+                read -r -p "Source: path to a site backup bundle (.tar.gz.gpg), OR existing site config name (e.g. cam), OR Enter for default state: " _src
+                _src="${_src#\"}"; _src="${_src%\"}"; _src="${_src#\'}"; _src="${_src%\'}"
+                if [[ "$_src" == "~/"* ]]; then
+                    recovery_real_user
+                    _src="${REAL_HOME}/${_src#\~/}"
+                fi
+                if [ -n "$_src" ]; then
+                    if [ -f "$_src" ] || [[ "$_src" == *.tar.gz.gpg ]] || [[ "$_src" == */* ]]; then
+                        [ -f "$_src" ] || die "Backup file not found: $_src"
+                        RECOVERY_BUNDLE="$_src"
+                    else
+                        CONFIG_NAME="$_src"
+                    fi
+                fi
             fi
             read -r -p "Dry run only (show the plan, write nothing)? [y/N]: " _dry
             case "${_dry,,}" in y|yes) NEWSITE_DRY_RUN=1 ;; esac
@@ -5607,7 +5616,7 @@ if ! step_done "chosen_upstream_ip"; then
         if command -v nmap >/dev/null 2>&1; then
             echo "Scanning the network for used IPs..."
             NETWORK="$(first_three_octets "$CURRENT_SUBNET").0/24"
-            USED_IPS="$(nmap -sn "$NETWORK" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
+            USED_IPS="$(timeout 15 nmap -sn -n --max-retries 1 --host-timeout 1s "$NETWORK" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
 
             echo "Currently used IPs on the network:"
             echo "$USED_IPS" | sort -t . -k 4 -n || true
@@ -5943,13 +5952,17 @@ suggest_free_ips_on_subnet() {
 
     if is_yes "$do_scan" && command -v nmap >/dev/null 2>&1; then
         echo
-        echo "Scanning ${network} for used addresses..."
-        used="$(nmap -sn "$network" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
-        if [ -n "$used" ]; then
-            echo "Used IPs on ${network}:"
-            echo "$used" | sort -t . -k 4 -n
+        if ! ip -4 route show "$network" 2>/dev/null | grep -q 'scope link'; then
+            echo "Skipping scan of ${network}: this machine has no local interface on that subnet."
         else
-            echo "nmap returned no live hosts (this machine may not reach ${network})."
+            echo "Scanning ${network} for used addresses..."
+            used="$(timeout 15 nmap -sn -n --max-retries 1 --host-timeout 1s "$network" 2>/dev/null | grep "Nmap scan report for" | awk '{print $NF}' | tr -d '()' || true)"
+            if [ -n "$used" ]; then
+                echo "Used IPs on ${network}:"
+                echo "$used" | sort -t . -k 4 -n
+            else
+                echo "nmap returned no live hosts (this machine may not reach ${network})."
+            fi
         fi
     elif is_yes "$do_scan"; then
         echo "nmap is not installed; suggesting unused last octets without a live scan."
@@ -6288,6 +6301,9 @@ declare -a ISP_SWITCH_PORT=()
 # =============================================================================
 
 info "External VLANs (managed by an upstream DHCP server)"
+echo "Do NOT count ISP uplink VLANs already entered above — they are handled separately."
+echo "Leave 0 unless you have extra non-ISP VLANs (e.g. a separate campus/corporate LAN)"
+echo "that should pass through the HP 5130 switches using another router's DHCP server."
 
 EXTERNAL_VLAN_LIST=()
 declare -A EXTERNAL_VLAN_CIDR=()    # vlan_id -> e.g. 192.168.40.0/24
