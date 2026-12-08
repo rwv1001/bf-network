@@ -1,0 +1,24 @@
+{
+  "description": "Migrate HP 5130 switch SSH access from RSA to ECDSA (secp256r1)",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": null,
+    "down": null,
+    "verify_up": [],
+    "verify_down": []
+  },
+  "post_update": {
+    "description": "Migrate HP 5130 switch SSH from RSA to ECDSA",
+    "notes": "Run from ~/bf-network on the site server. The script is safe and idempotent: it stages ECDSA and verifies strict ECDSA-only login via a temporary user on every switch before modifying the live SSH user, updates .env and shared/ssh-known-hosts/known_hosts, recreates kea/web/watchdog, and verifies switch port discovery. Once satisfied, run the final command to remove legacy RSA keys from the switches.",
+    "commands": [
+      "./scripts/migrate-switch-ssh-ecdsa.sh --dry-run",
+      "./scripts/migrate-switch-ssh-ecdsa.sh",
+      "# Once satisfied, remove legacy RSA keys from the switches too:",
+      "./scripts/migrate-switch-ssh-ecdsa.sh --remove-rsa"
+    ]
+  },
+  "notes": "Manifest named for starting commit caa5c8e so sites upgrading past caa5c8e receive the ECDSA switch SSH migration instructions. Sites already migrated to ECDSA can safely skip or re-run the script (it is idempotent)."
+}
