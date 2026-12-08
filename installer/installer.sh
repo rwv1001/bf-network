@@ -1177,10 +1177,12 @@ EOF
 }
 
 # Comware public-key-code body (hex, 64 chars/line) from an OpenSSH .pub file.
+# Uses -m pkcs8 so both ECDSA and RSA OpenSSH public keys convert cleanly to
+# ASN.1 SubjectPublicKeyInfo DER hex accepted by `public-key-code begin`.
 comware_public_key_body() {
     local pubfile="$1"
     local pem raw
-    pem="$(ssh-keygen -f "$pubfile" -e -m pem)"
+    pem="$(ssh-keygen -f "$pubfile" -e -m pkcs8)"
     raw="$(printf '%s\n' "$pem" | openssl pkey -pubin -inform PEM -outform DER 2>/dev/null | xxd -p -c 256 | tr -d '\n' | tr '[:lower:]' '[:upper:]')"
     [ -n "$raw" ] || return 1
     printf '%s\n' "$raw" | fold -w 64
@@ -1815,7 +1817,7 @@ add_switch_to_existing_network() {
     echo "Plug its console cable in. Do not connect the inter-switch cable until the end."
     echo
 
-    local default_key="${SAVED_ANSWERS[switch_key_path]:-$REAL_HOME/.ssh/id_rsa_hp5130}"
+    local default_key="${SAVED_ANSWERS[switch_key_path]:-$REAL_HOME/.ssh/id_ecdsa_hp5130}"
     local default_user="${SAVED_ANSWERS[NEW_USERNAME]:-robert}"
     local default_mgmt="${SAVED_ANSWERS[MANAGEMENT_VLAN]:-99}"
     local default_wired="${SAVED_ANSWERS[WIRED_VLAN]:-250}"
@@ -6602,7 +6604,7 @@ setup_nat_logger_keys() {
 # =============================================================================
 
 SSH_DIR="$REAL_HOME/.ssh"
-BASE_KEY_NAME="id_rsa_hp5130"
+BASE_KEY_NAME="id_ecdsa_hp5130"
 DEFAULT_KEY_PATH="$SSH_DIR/$BASE_KEY_NAME"
 
 if [ ! -d "$SSH_DIR" ]; then
@@ -6632,7 +6634,7 @@ if ! answer_exists "switch_key_path"; then
         if is_yes "$create_new_key"; then
             version=1
             while true; do
-                VERSIONED_KEY="id_rsa_hp5130v$(printf "%03d" "$version")"
+                VERSIONED_KEY="id_ecdsa_hp5130v$(printf "%03d" "$version")"
                 NEW_KEY_PATH="$SSH_DIR/$VERSIONED_KEY"
                 if [ ! -e "$NEW_KEY_PATH" ] && [ ! -e "$NEW_KEY_PATH.pub" ]; then
                     KEY_PATH="$NEW_KEY_PATH"
@@ -6642,7 +6644,7 @@ if ! answer_exists "switch_key_path"; then
             done
             save_answer "switch_key_path" "$KEY_PATH"
             echo "Creating new key: $KEY_PATH"
-            ssh-keygen -t rsa -b 2048 -f "$KEY_PATH" -N "" -C "hp5130-$(hostname)-v$(printf "%03d" "$version")"
+            ssh-keygen -t ecdsa -b 256 -f "$KEY_PATH" -N "" -C "hp5130-$(hostname)-v$(printf "%03d" "$version")"
             chown "$REAL_USER":"$REAL_USER" "$KEY_PATH" "$KEY_PATH.pub"
         else
             save_answer "switch_key_path" "$KEY_PATH"
@@ -6652,7 +6654,7 @@ if ! answer_exists "switch_key_path"; then
         rm -f "$KEY_PATH" "$KEY_PATH.pub"
         save_answer "switch_key_path" "$KEY_PATH"
         echo "Generating new SSH key pair for switch access..."
-        ssh-keygen -t rsa -b 2048 -f "$KEY_PATH" -N "" -C "hp5130-$(hostname)"
+        ssh-keygen -t ecdsa -b 256 -f "$KEY_PATH" -N "" -C "hp5130-$(hostname)"
         chown "$REAL_USER":"$REAL_USER" "$KEY_PATH" "$KEY_PATH.pub"
     fi
 fi
@@ -6664,10 +6666,8 @@ else
     echo "Using saved switch key: $KEY_PATH"
 fi
 
-PUBKEY_PEM="$(ssh-keygen -f "${KEY_PATH}.pub" -e -m pem)"
-RAW_KEY="$(printf '%s\n' "$PUBKEY_PEM" | openssl pkey -pubin -inform PEM -outform DER 2>/dev/null | xxd -p -c 256 | tr -d '\n' | tr '[:lower:]' '[:upper:]')"
-[ -n "$RAW_KEY" ] || die "Failed to convert public key to HP 5130 format."
-PUBLIC_KEY="$(echo "$RAW_KEY" | fold -w 64)"
+PUBLIC_KEY="$(comware_public_key_body "${KEY_PATH}.pub")" \
+    || die "Failed to convert public key to HP 5130 format."
 
 # =============================================================================
 # Collect new switch username and Pi server setup questions

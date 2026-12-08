@@ -1146,8 +1146,28 @@ if {$username ne "" && $pubkey ne ""} {
 
     
 
-    # Enable SSH server
+    # Create ECDSA (secp256r1) host key and remove the factory RSA host key so
+    # SSH uses ECDSA exclusively.
     expect "]"
+    send "public-key local create ecdsa secp256r1\r"
+    expect {
+        -re {\[Y/N\]:?} {
+            send "Y\r"
+            expect "]"
+        }
+        "]" {}
+    }
+
+    send "public-key local destroy rsa\r"
+    expect {
+        -re {\[Y/N\]:?} {
+            send "Y\r"
+            expect "]"
+        }
+        "]" {}
+    }
+
+    # Enable SSH server
     send "ssh server enable\r"
 
     # Configure domain for local authentication
