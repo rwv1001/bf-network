@@ -1175,3 +1175,202 @@ This is an automated message from {portal_name}
 """
 
     return send_email(to_email, subject, html_body, text_body)
+
+
+def _get_vlan_admin_recipients():
+    """Return list of {'email', 'username'} for admins with can_manage_vlans=True."""
+    from models import Admin
+
+    admins = Admin.query.filter(
+        Admin.can_manage_vlans == True,
+        Admin.email != None,
+        Admin.email != '',
+    ).all()
+
+    if not admins:
+        fallback = (ADMIN_EMAIL or os.getenv('ADMIN_EMAIL', '')).strip()
+        if not fallback:
+            logger.warning("No admins with manage_vlans permission and email configured; skipping VLAN capacity email")
+            return []
+        return [{'email': fallback, 'username': 'Admin'}]
+
+    seen = set()
+    recipients = []
+    for admin in admins:
+        addr = (admin.email or '').strip()
+        if addr and addr.lower() not in seen:
+            seen.add(addr.lower())
+            recipients.append({'email': addr, 'username': admin.username})
+    return recipients
+
+
+def notify_vlan_admins_subnet_increase(alert):
+    """
+    Email VLAN admins that a VLAN's active leases have exceeded the high
+    utilization threshold and its subnet size should be increased.
+
+    Returns the number of emails queued/sent.
+    """
+    recipients = _get_vlan_admin_recipients()
+    if not recipients:
+        return 0
+
+    portal_name = os.getenv('PORTAL_NAME', 'Blackfriars Network Portal')
+    vlan_id = alert['vlan_id']
+    vlan_name = alert.get('display_name') or alert.get('status') or f'VLAN {vlan_id}'
+    prefix = alert['prefix']
+    suggested_prefix = alert['suggested_prefix']
+    active_leases = alert['active_leases']
+    available_leases = alert['available_leases']
+    utilization_pct = alert['utilization_pct']
+    threshold_pct = alert['threshold_pct']
+
+    subject = (
+        f"Action Recommended: Increase Subnet Size for {vlan_name} (VLAN {vlan_id}) "
+        f"\u2013 {utilization_pct:.1f}% Full"
+    )
+
+    sent = 0
+    for recipient in recipients:
+        username = recipient['username']
+        html_body = f"""
+        <html><body style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto;">
+            <div style="background: #b91c1c; color: white; padding: 24px 28px; border-radius: 8px 8px 0 0;">
+                <h1 style="margin: 0; font-size: 20px;">High DHCP Lease Utilization \u2013 VLAN {vlan_id}</h1>
+            </div>
+            <div style="background: #f9f9f9; padding: 28px; border: 1px solid #dde2e8; border-top: none; border-radius: 0 0 8px 8px;">
+                <p>Hi <strong>{username}</strong>,</p>
+                <p>Active DHCP leases on <strong>{vlan_name} (VLAN {vlan_id})</strong> have exceeded
+                   <strong>{threshold_pct:.0f}%</strong> of available capacity.</p>
+                <ul>
+                    <li><strong>Current subnet size:</strong> /{prefix} ({available_leases} available leases)</li>
+                    <li><strong>Active leases:</strong> {active_leases} ({utilization_pct:.1f}%)</li>
+                    <li><strong>Recommended next size:</strong> /{suggested_prefix}</li>
+                </ul>
+                <p>Please open the <strong>VLAN Configuration</strong> page in the admin portal to
+                   increase the subnet size for VLAN {vlan_id} before the pool is exhausted.</p>
+                <p style="font-size: 12px; color: #888; margin-top: 24px;">
+                    This is an automated capacity alert from {portal_name}.
+                </p>
+            </div>
+        </body></html>
+        """
+
+        text_body = (
+            f"Hi {username},\n\n"
+            f"Active DHCP leases on {vlan_name} (VLAN {vlan_id}) have exceeded "
+            f"{threshold_pct:.0f}% of available capacity.\n\n"
+            f"  Current subnet size: /{prefix} ({available_leases} available leases)\n"
+            f"  Active leases:       {active_leases} ({utilization_pct:.1f}%)\n"
+            f"  Recommended size:    /{suggested_prefix}\n\n"
+            f"Please open the VLAN Configuration page in the admin portal to increase "
+            f"the subnet size for VLAN {vlan_id} before the pool is exhausted.\n\n"
+            f"---\nAutomated capacity alert from {portal_name}\n"
+        )
+
+        if send_email(recipient['email'], subject, html_body, text_body):
+            sent += 1
+    return sent
+
+
+def notify_vlan_admins_subnet_decrease(alert):
+    """
+    Email VLAN admins that a VLAN's peak lease count stayed low over the
+    observation window and its subnet size can safely be reduced.
+
+    Returns the number of emails queued/sent.
+    """
+    recipients = _get_vlan_admin_recipients()
+    if not recipients:
+        return 0
+
+    portal_name = os.getenv('PORTAL_NAME', 'Blackfriars Network Portal')
+    vlan_id = alert['vlan_id']
+    vlan_name = alert.get('display_name') or alert.get('status') or f'VLAN {vlan_id}'
+    prefix = alert['prefix']
+    suggested_prefix = alert['suggested_prefix']
+    peak_leases = alert['peak_leases']
+    available_leases = alert['available_leases']
+    next_smaller_available = alert['next_smaller_available']
+    current_peak_pct = alert['current_peak_pct']
+    smaller_peak_pct = alert['smaller_peak_pct']
+    window_days = alert['window_days']
+    threshold_pct = alert['threshold_pct']
+    valid_range = alert.get('next_smaller_valid_range') or ''
+    conflicting_fixed = alert.get('conflicting_fixed_ips') or []
+
+    fixed_warning_html = (
+        "<p><strong>Note on fixed IP reservations:</strong> Before downsizing, you may need to "
+        "reassign any fixed/reserved IPs on this VLAN so they fall within the smaller valid range"
+        + (f" (<strong>{valid_range}</strong> for /{suggested_prefix})" if valid_range else "")
+        + ", depending on their current addresses and how much you reduce the subnet size.</p>"
+    )
+    fixed_warning_text = (
+        "Note on fixed IP reservations: Before downsizing, you may need to reassign any "
+        "fixed/reserved IPs on this VLAN so they fall within the smaller valid range"
+        + (f" ({valid_range} for /{suggested_prefix})" if valid_range else "")
+        + ", depending on their current addresses and how much you reduce the subnet size.\n"
+    )
+
+    if conflicting_fixed:
+        items_html = "".join(f"<li>{item}</li>" for item in conflicting_fixed)
+        fixed_warning_html += (
+            f"<p>Fixed IPs that would need reassignment before reducing to /{suggested_prefix}:</p>"
+            f"<ul>{items_html}</ul>"
+        )
+        fixed_warning_text += (
+            f"\nFixed IPs that would need reassignment before reducing to /{suggested_prefix}:\n"
+            + "\n".join(f"  - {item}" for item in conflicting_fixed)
+            + "\n"
+        )
+
+    subject = (
+        f"Subnet Size Review: Safe to Reduce {vlan_name} (VLAN {vlan_id}) "
+        f"from /{prefix} to /{suggested_prefix}"
+    )
+
+    sent = 0
+    for recipient in recipients:
+        username = recipient['username']
+        html_body = f"""
+        <html><body style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto;">
+            <div style="background: #2c7a7b; color: white; padding: 24px 28px; border-radius: 8px 8px 0 0;">
+                <h1 style="margin: 0; font-size: 20px;">Subnet Size Can Be Reduced \u2013 VLAN {vlan_id}</h1>
+            </div>
+            <div style="background: #f9f9f9; padding: 28px; border: 1px solid #dde2e8; border-top: none; border-radius: 0 0 8px 8px;">
+                <p>Hi <strong>{username}</strong>,</p>
+                <p>Over the past <strong>{window_days} days</strong>, active DHCP leases on
+                   <strong>{vlan_name} (VLAN {vlan_id})</strong> never exceeded
+                   <strong>{threshold_pct:.0f}%</strong> of the next smaller subnet size (/{suggested_prefix}),
+                   so it is OK to reduce the subnet size if you wish.</p>
+                <ul>
+                    <li><strong>Current subnet size:</strong> /{prefix} ({available_leases} available leases)</li>
+                    <li><strong>{window_days}-day peak active leases:</strong> {peak_leases} ({current_peak_pct:.1f}% of /{prefix}; {smaller_peak_pct:.1f}% of /{suggested_prefix})</li>
+                    <li><strong>Suggested smaller size:</strong> /{suggested_prefix} ({next_smaller_available} available leases{f', valid fixed-IP range {valid_range}' if valid_range else ''})</li>
+                </ul>
+                {fixed_warning_html}
+                <p style="font-size: 12px; color: #888; margin-top: 24px;">
+                    This is an automated monthly capacity review from {portal_name}.
+                </p>
+            </div>
+        </body></html>
+        """
+
+        text_body = (
+            f"Hi {username},\n\n"
+            f"Over the past {window_days} days, active DHCP leases on {vlan_name} (VLAN {vlan_id}) "
+            f"never exceeded {threshold_pct:.0f}% of the next smaller subnet size (/{suggested_prefix}), "
+            f"so it is OK to reduce the subnet size if you wish.\n\n"
+            f"  Current subnet size:      /{prefix} ({available_leases} available leases)\n"
+            f"  {window_days}-day peak active leases: {peak_leases} "
+            f"({current_peak_pct:.1f}% of /{prefix}; {smaller_peak_pct:.1f}% of /{suggested_prefix})\n"
+            f"  Suggested smaller size:   /{suggested_prefix} ({next_smaller_available} available leases"
+            + (f", valid fixed-IP range {valid_range}" if valid_range else "")
+            + ")\n\n"
+            f"{fixed_warning_text}\n"
+            f"---\nAutomated monthly capacity review from {portal_name}\n"
+        )
+
+        if send_email(recipient['email'], subject, html_body, text_body):
+            sent += 1
+    return sent

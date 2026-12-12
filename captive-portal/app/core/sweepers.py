@@ -559,3 +559,314 @@ def startup_host_firewall(app) -> None:
                            result.stdout.strip() or '<empty>', result.stderr.strip() or '<empty>')
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# VLAN subnet lease capacity monitor
+# ---------------------------------------------------------------------------
+
+def _available_leases_for_vlan(vlan_id: int, prefix: int, wired_vlan: int, mgmt_vlan: int) -> int:
+    """Return usable DHCP pool capacity for a VLAN at the given prefix."""
+    from core.vlan_utils import pool_bounds_for_prefix
+    if int(vlan_id) in (int(wired_vlan), int(mgmt_vlan)):
+        return max(0, (2 ** (32 - int(prefix))) - 2)
+    reg_start, reg_end, _, _ = pool_bounds_for_prefix(int(prefix))
+    return max(0, reg_end - reg_start + 1)
+
+
+def _evaluate_vlan_capacity(
+    observations: list,
+    state: dict,
+    now_ts: float,
+    high_pct: float = 90.0,
+    low_pct: float = 80.0,
+    high_cooldown_sec: float = 86400.0,
+    low_window_sec: float = 30 * 86400.0,
+    min_prefix: int = 21,
+    max_prefix: int = 24,
+) -> tuple:
+    """
+    Evaluate per-VLAN lease utilization against high/low thresholds and update
+    persistent observation state.
+
+    Returns (high_alerts, low_alerts, updated_state).
+    """
+    updated_state = dict(state or {})
+    high_alerts = []
+    low_alerts = []
+    window_days = max(1, int(round(low_window_sec / 86400.0)))
+
+    for obs in observations:
+        key = str(obs['vlan_id'])
+        prefix = int(obs['prefix'])
+        active = int(obs['active_leases'])
+        avail = int(obs['available_leases'])
+
+        entry = dict(updated_state.get(key) or {})
+        if entry.get('prefix') != prefix or entry.get('window_start') is None:
+            entry = {
+                'prefix': prefix,
+                'window_start': now_ts,
+                'peak_leases': active,
+                'last_high_alert_at': None,
+            }
+        else:
+            entry['peak_leases'] = max(int(entry.get('peak_leases') or 0), active)
+
+        # High-utilization alert (> high_pct of current available leases, unless at max size)
+        if avail > 0 and prefix > min_prefix:
+            pct = (active / avail) * 100.0
+            if pct > high_pct:
+                last_high = entry.get('last_high_alert_at')
+                if last_high is None or (now_ts - float(last_high)) >= high_cooldown_sec:
+                    high_alerts.append({
+                        'vlan_id': obs['vlan_id'],
+                        'status': obs.get('status', ''),
+                        'display_name': obs.get('display_name', ''),
+                        'prefix': prefix,
+                        'suggested_prefix': prefix - 1,
+                        'active_leases': active,
+                        'available_leases': avail,
+                        'utilization_pct': round(pct, 1),
+                        'threshold_pct': high_pct,
+                    })
+                    entry['last_high_alert_at'] = now_ts
+
+        # Low-utilization monthly review (peak never exceeded low_pct of next smaller subnet)
+        elapsed = now_ts - float(entry['window_start'])
+        if elapsed >= low_window_sec:
+            next_avail = int(obs.get('next_smaller_available') or 0)
+            if prefix < max_prefix and next_avail > 0:
+                peak = int(entry['peak_leases'])
+                smaller_pct = (peak / next_avail) * 100.0
+                current_pct = (peak / avail) * 100.0 if avail > 0 else 0.0
+                if smaller_pct <= low_pct:
+                    low_alerts.append({
+                        'vlan_id': obs['vlan_id'],
+                        'status': obs.get('status', ''),
+                        'display_name': obs.get('display_name', ''),
+                        'prefix': prefix,
+                        'suggested_prefix': prefix + 1,
+                        'peak_leases': peak,
+                        'available_leases': avail,
+                        'next_smaller_available': next_avail,
+                        'current_peak_pct': round(current_pct, 1),
+                        'smaller_peak_pct': round(smaller_pct, 1),
+                        'window_days': window_days,
+                        'threshold_pct': low_pct,
+                        'next_smaller_valid_range': obs.get('next_smaller_valid_range', ''),
+                        'conflicting_fixed_ips': obs.get('conflicting_fixed_ips') or [],
+                    })
+            # Roll window forward for the next month
+            entry['window_start'] = now_ts
+            entry['peak_leases'] = active
+
+        updated_state[key] = entry
+
+    return high_alerts, low_alerts, updated_state
+
+
+def _sweep_vlan_subnet_capacity(app) -> None:
+    """Background thread: monitor per-VLAN DHCP lease utilization and email VLAN admins."""
+    interval = int(os.getenv('VLAN_CAPACITY_SWEEP_INTERVAL', '300'))
+    high_pct = float(os.getenv('VLAN_CAPACITY_HIGH_PCT', '90'))
+    low_pct = float(os.getenv('VLAN_CAPACITY_LOW_PCT', '80'))
+    high_cooldown_sec = float(os.getenv('VLAN_CAPACITY_HIGH_COOLDOWN_HOURS', '24')) * 3600.0
+    low_window_sec = float(os.getenv('VLAN_CAPACITY_LOW_WINDOW_DAYS', '30')) * 86400.0
+
+    # Stagger initial start so startup hooks finish first
+    time.sleep(30 + (os.getpid() % 10))
+
+    while True:
+        try:
+            with app.app_context():
+                import ipaddress
+                from datetime import datetime
+                from sqlalchemy import text
+                from extensions import db
+                from models import Device, IPLease, Setting
+                from core.vlan_utils import (
+                    POOL_PREFIX_CHOICES, POOL_PREFIX_STATUSES,
+                    get_management_vlan_id, get_vlan_entries,
+                    get_vlan_prefix_map, get_wired_vlan_id,
+                    is_blocked_pool_ip, pool_bounds_for_prefix,
+                )
+                from blueprints.admin.vlans import _valid_fixed_ip_range
+                from kea_integration import get_kea_client
+                from email_service import (
+                    notify_vlan_admins_subnet_decrease,
+                    notify_vlan_admins_subnet_increase,
+                )
+
+                try:
+                    # Transaction-scoped advisory lock prevents duplicate emails across Gunicorn workers
+                    lock_ok = db.session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(99042)")
+                    ).scalar()
+                    if not lock_ok:
+                        continue
+
+                    wired_vlan = get_wired_vlan_id()
+                    mgmt_vlan = get_management_vlan_id()
+                    min_prefix = min(POOL_PREFIX_CHOICES)
+                    max_prefix = max(POOL_PREFIX_CHOICES)
+                    prefix_map = get_vlan_prefix_map()
+                    entries = get_vlan_entries()
+
+                    kea = None
+                    try:
+                        kea_socket = os.getenv('KEA_CONTROL_SOCKET', '/kea/sockets/kea4-ctrl-socket')
+                        kea = get_kea_client(control_socket=kea_socket)
+                    except Exception:
+                        pass
+
+                    fixed_devices = (
+                        Device.query
+                        .filter(Device.fixed_ip.isnot(None), Device.fixed_ip != '')
+                        .all()
+                    )
+
+                    now_dt = datetime.utcnow()
+                    now_ts = time.time()
+                    observations = []
+
+                    for entry in entries:
+                        if not entry.vlan_id or entry.status not in POOL_PREFIX_STATUSES:
+                            continue
+                        if int(entry.vlan_id) == mgmt_vlan:
+                            continue
+
+                        vid = int(entry.vlan_id)
+                        prefix = int(prefix_map.get(entry.status, 24) or 24)
+                        avail = _available_leases_for_vlan(vid, prefix, wired_vlan, mgmt_vlan)
+
+                        # Prefer live Kea lease count; fall back to DB IPLease table
+                        active_count = None
+                        if kea:
+                            try:
+                                leases = kea.get_leases_for_subnet(vid)
+                                count = 0
+                                for lease in leases:
+                                    if lease.get('state', 0) != 0:
+                                        continue
+                                    ip_str = (lease.get('ip-address') or '').strip()
+                                    if not ip_str:
+                                        continue
+                                    if vid != wired_vlan and is_blocked_pool_ip(ip_str):
+                                        continue
+                                    count += 1
+                                active_count = count
+                            except Exception:
+                                active_count = None
+
+                        if active_count is None:
+                            q = IPLease.query.filter(
+                                IPLease.vlan_id == vid,
+                                IPLease.lease_expiry > now_dt,
+                            )
+                            if vid != wired_vlan:
+                                q = q.filter(IPLease.from_blocked_pool == False)  # noqa: E712
+                            active_count = q.count()
+
+                        next_avail = 0
+                        next_range = ''
+                        conflicting_fixed = []
+                        if prefix < max_prefix:
+                            next_pfx = prefix + 1
+                            next_avail = _available_leases_for_vlan(vid, next_pfx, wired_vlan, mgmt_vlan)
+                            try:
+                                next_net, v_start, v_end = _valid_fixed_ip_range(
+                                    vid, next_pfx, wired_vlan=wired_vlan, mgmt_vlan=mgmt_vlan
+                                )
+                                next_range = f"{v_start} - {v_end}"
+                                cur_net = ipaddress.IPv4Network(
+                                    f"{os.getenv('NETWORK_WORD', '192.168')}.{vid}.0/{prefix}",
+                                    strict=False,
+                                )
+                                for dev in fixed_devices:
+                                    ip_raw = (dev.fixed_ip or '').strip()
+                                    try:
+                                        ip_obj = ipaddress.IPv4Address(ip_raw)
+                                    except ValueError:
+                                        continue
+                                    dev_vlan = dev.assigned_vlan or dev.current_vlan
+                                    if dev_vlan != vid and ip_obj not in cur_net:
+                                        continue
+                                    if ip_obj not in next_net or not (v_start <= ip_obj <= v_end):
+                                        label = f"{dev.mac_address}, {dev.device_name}" if dev.device_name else dev.mac_address
+                                        conflicting_fixed.append(f"{ip_raw} ({label})")
+                            except Exception:
+                                pass
+
+                        observations.append({
+                            'vlan_id': vid,
+                            'status': entry.status,
+                            'display_name': entry.display_name or entry.status.title(),
+                            'prefix': prefix,
+                            'active_leases': active_count,
+                            'available_leases': avail,
+                            'next_smaller_available': next_avail,
+                            'next_smaller_valid_range': next_range,
+                            'conflicting_fixed_ips': conflicting_fixed,
+                        })
+
+                    raw_state = Setting.get_value('vlan_capacity_monitor_state', '{}')
+                    try:
+                        prev_state = json.loads(raw_state) if raw_state else {}
+                    except Exception:
+                        prev_state = {}
+
+                    high_alerts, low_alerts, updated_state = _evaluate_vlan_capacity(
+                        observations=observations,
+                        state=prev_state,
+                        now_ts=now_ts,
+                        high_pct=high_pct,
+                        low_pct=low_pct,
+                        high_cooldown_sec=high_cooldown_sec,
+                        low_window_sec=low_window_sec,
+                        min_prefix=min_prefix,
+                        max_prefix=max_prefix,
+                    )
+
+                    Setting.set_value('vlan_capacity_monitor_state', json.dumps(updated_state))
+                    db.session.commit()
+
+                    for alert in high_alerts:
+                        try:
+                            sent = notify_vlan_admins_subnet_increase(alert)
+                            logger.info(
+                                "VLAN %s high-capacity alert sent to %d admin(s) (%d/%d = %.1f%%)",
+                                alert['vlan_id'], sent, alert['active_leases'],
+                                alert['available_leases'], alert['utilization_pct'],
+                            )
+                        except Exception as exc:
+                            logger.warning("Failed to send VLAN %s high-capacity email: %s", alert['vlan_id'], exc)
+
+                    for alert in low_alerts:
+                        try:
+                            sent = notify_vlan_admins_subnet_decrease(alert)
+                            logger.info(
+                                "VLAN %s low-capacity review sent to %d admin(s) (peak %d)",
+                                alert['vlan_id'], sent, alert['peak_leases'],
+                            )
+                        except Exception as exc:
+                            logger.warning("Failed to send VLAN %s low-capacity email: %s", alert['vlan_id'], exc)
+                finally:
+                    db.session.remove()
+        except Exception as exc:
+            logger.warning("VLAN capacity sweep failed: %s", exc)
+
+        heartbeat('vlan-capacity-sweep')
+        time.sleep(interval)
+
+
+def start_vlan_capacity_sweeper(app) -> None:
+    enabled = os.getenv('VLAN_CAPACITY_SWEEP_ENABLED', 'true').strip().lower()
+    if enabled in {'0', 'false', 'no', 'off'}:
+        return
+    threading.Thread(
+        target=_sweep_vlan_subnet_capacity,
+        args=(app,),
+        daemon=True,
+        name='vlan-capacity-sweep',
+    ).start()
