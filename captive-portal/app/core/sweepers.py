@@ -407,8 +407,8 @@ def startup_network_enforcement_baseline(app) -> None:
             with app.app_context():
                 from core.network import reset_acl_baseline, reapply_all_ip_blocks
 
-                # 1. Push structural ACL/PBR baseline
-                ok = reset_acl_baseline()
+                # 1. Push structural ACL/PBR baseline only if policy/script changed
+                ok = reset_acl_baseline(force=False)
                 if not ok:
                     logger.warning("Startup ACL baseline push failed")
 

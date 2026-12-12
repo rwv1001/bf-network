@@ -1,0 +1,27 @@
+{
+  "description": "Skip unchanged HP5130 ACL baseline pushes on web startup, parallelize switch baseline pushes, update ACL 3001 in place, and release db.session before firmware DB migrations to avoid ALTER TABLE admins deadlocks",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "migrate-admin-watchdog-emails-up.sh",
+    "down": null,
+    "verify_up": [
+      {"type": "column", "table": "admins", "column": "receive_watchdog_emails"}
+    ]
+  },
+  "post_update": {
+    "description": "Restart the web container so the updated firmware stream handler and parallel/fingerprinted ACL baseline logic take effect.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Restart the web container after rolling back.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "notes": "No new environment variables or database schema changes. The first web restart after upgrading will run one parallel ACL baseline push to record initial switch fingerprints; subsequent restarts with unchanged policy will skip the switch push."
+}

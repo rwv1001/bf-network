@@ -15,6 +15,7 @@ Covers:
 - reset_acl_queue_files()
 """
 
+import hashlib
 import ipaddress
 import logging
 import os
@@ -22,6 +23,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import json
 from datetime import datetime
@@ -338,30 +340,91 @@ def parse_switch_isp_routers(config_text: str) -> dict:
     for match in re.finditer(r'nqa entry admin\s+([a-z0-9_-]+)', config_text, re.IGNORECASE):
         nqa_names.add(match.group(1).lower())
 
+    # Extract existing rule IDs in ACL 3001 so baseline can update it in place
+    # and only remove genuinely stale rules (avoiding `undo acl advanced 3001`).
+    acl_3001_rules = []
+    acl_match = re.search(
+        r'^acl\s+(?:advanced|number)\s+3001\b.*?(?=^#|\Z)',
+        config_text,
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    if acl_match:
+        for rmatch in re.finditer(r'^\s*rule\s+(\d+)\b', acl_match.group(0), re.MULTILINE):
+            rid = int(rmatch.group(1))
+            if rid not in acl_3001_rules:
+                acl_3001_rules.append(rid)
+
     return {
         "pbr_names": sorted(list(pbr_names)),
         "nqa_names": sorted(list(nqa_names)),
         "uplink_vlans": uplink_vlans,
+        "acl_3001_rules": sorted(acl_3001_rules),
         "timestamp": datetime.utcnow().isoformat() + "Z"
     }
 
 
-def reset_acl_baseline() -> bool:
+def _compute_acl_baseline_fingerprint(
+    policy_path: str,
+    script_path: str,
+    kea_path: str = None,
+) -> str:
+    """Return a deterministic SHA-256 fingerprint of all inputs to hp5130-acl-baseline.sh."""
+    h = hashlib.sha256()
+
+    try:
+        with open(policy_path, "r", encoding="utf-8") as fh:
+            policy = json.load(fh)
+        policy_copy = dict(policy)
+        policy_copy.pop("generated_at", None)
+        h.update(json.dumps(policy_copy, sort_keys=True).encode("utf-8"))
+    except Exception:
+        h.update(b"missing-policy")
+
+    kea_path = kea_path or os.getenv("KEA_CONFIG_PATH", "/kea/config/dhcp4.json")
+    try:
+        with open(kea_path, "r", encoding="utf-8") as fh:
+            kea_data = json.load(fh)
+        subnets = [
+            {
+                "id": s.get("id"),
+                "subnet": s.get("subnet"),
+                "pools": s.get("pools"),
+            }
+            for s in kea_data.get("Dhcp4", {}).get("subnet4", [])
+        ]
+        h.update(json.dumps(subnets, sort_keys=True).encode("utf-8"))
+    except Exception:
+        h.update(b"missing-kea")
+
+    try:
+        with open(script_path, "rb") as fh:
+            h.update(fh.read())
+    except Exception:
+        h.update(b"missing-script")
+
+    env_keys = (
+        "PORTAL_IP", "HIJACK_DNS_IP", "ORACLE_VPS_HOST", "DOH_DOT_IPS",
+        "WIRED_VLAN", "MANAGEMENT_VLAN", "PORTAL_FORWARD_PORT",
+        "UNIFI_FORWARD_PORT", "NETWORK_WORD",
+        "WIRED_INBOUND_ACL", "WIRED_OUTBOUND_ACL", "WIRED_PORT_ACL",
+        "ROUTER_UPLINK_ACL_MIN", "ROUTER_UPLINK_ACL_MAX",
+    )
+    env_snapshot = {k: os.getenv(k, "") for k in env_keys}
+    h.update(json.dumps(env_snapshot, sort_keys=True).encode("utf-8"))
+    return h.hexdigest()
+
+
+def reset_acl_baseline(force: bool = True) -> bool:
     """
-    Re-apply HP5130 ACL/PBR baseline on ALL configured switches.
+    Re-apply HP5130 ACL/PBR baseline on configured switches in parallel.
 
-    The baseline script reads:
-      - HP5130_POLICY_PATH (desired state)
-      - HP5130_CURRENT_CONFIG_PATH (current state on the switch, used for cleanup)
-
-    This function:
-    - Fetches the current configuration from each switch
-    - Parses it to extract existing PBRs/NQAs
-    - Writes the state to HP5130_CURRENT_CONFIG_PATH
-    - Calls the baseline script with both files available
+    When force=False (used on container startup), switches whose stored
+    baseline fingerprint already matches the current policy/Kea/script inputs
+    are skipped so restarting `web` causes zero network disruption.
     """
     from core.switch import get_switch_hosts, run_switch_command
-    from core.hp5130_policy import write_hp5130_policy_file    
+    from core.hp5130_policy import write_hp5130_policy_file
+    from models import Setting
 
     script_path = os.getenv(
         'ACL_BASELINE_SCRIPT',
@@ -371,7 +434,6 @@ def reset_acl_baseline() -> bool:
         'HP5130_POLICY_PATH',
         '/scripts/scriptdata/hp5130-policy.json',
     )
-
     current_config_path = os.getenv(
         'HP5130_CURRENT_CONFIG_PATH',
         '/scripts/scriptdata/hp5130-current-config.json'
@@ -386,31 +448,7 @@ def reset_acl_baseline() -> bool:
         return False
 
     # ------------------------------------------------------------------
-    # Step 1: Fetch and parse current switch configuration
-    # ------------------------------------------------------------------
-    switch_state = {}
-    for host in switch_hosts:
-        try:
-            output = run_switch_command(host, "display current-configuration", disable_paging=True)
-            if output:
-                switch_state[host] = parse_switch_isp_routers(output)
-            else:
-                logger.warning("Failed to get current-configuration from %s", host)
-        except Exception as exc:
-            logger.warning("Error fetching config from %s: %s", host, exc)
-
-    # Write current switch state so the shell script can use it for cleanup
-    try:
-        os.makedirs(os.path.dirname(current_config_path), exist_ok=True)
-        with open(current_config_path, "w", encoding="utf-8") as f:
-            json.dump(switch_state, f, indent=2)
-        logger.info("Current switch state written to %s", current_config_path)
-    except Exception as exc:
-        logger.exception("Failed to write current switch state to %s: %s", current_config_path, exc)
-        return False
-
-    # ------------------------------------------------------------------
-    # Step 2: Refresh HP5130 policy JSON from database
+    # Step 1: Refresh HP5130 policy JSON from database & check fingerprint
     # ------------------------------------------------------------------
     try:
         write_hp5130_policy_file(policy_path)
@@ -431,21 +469,72 @@ def reset_acl_baseline() -> bool:
         logger.error("HP5130 policy JSON not found: %s", policy_path)
         return False
 
-    # ------------------------------------------------------------------
-    # Step 3: Run baseline script on each switch
-    # ------------------------------------------------------------------
+    fingerprint = _compute_acl_baseline_fingerprint(policy_path, script_path)
+    stored_fps = {}
+    try:
+        raw_fps = Setting.get_value('acl_baseline_fingerprints', '{}')
+        if raw_fps:
+            parsed = json.loads(raw_fps)
+            if isinstance(parsed, dict):
+                stored_fps = parsed
+    except Exception:
+        stored_fps = {}
 
-    all_ok = True
+    if force:
+        target_hosts = list(switch_hosts)
+    else:
+        target_hosts = [h for h in switch_hosts if stored_fps.get(h) != fingerprint]
+        if not target_hosts:
+            logger.info(
+                "ACL baseline unchanged for all %d switch(es) (%s) — skipping push",
+                len(switch_hosts), fingerprint[:12],
+            )
+            return True
+        logger.info(
+            "ACL baseline changed (%s) — pushing to %d/%d switch(es): %s",
+            fingerprint[:12], len(target_hosts), len(switch_hosts), ', '.join(target_hosts),
+        )
+
+    # ------------------------------------------------------------------
+    # Step 2: Fetch and parse current switch configurations in parallel
+    # ------------------------------------------------------------------
+    def _fetch_one(host):
+        try:
+            output = run_switch_command(host, "display current-configuration", disable_paging=True)
+            if output:
+                return host, parse_switch_isp_routers(output)
+            logger.warning("Failed to get current-configuration from %s", host)
+        except Exception as exc:
+            logger.warning("Error fetching config from %s: %s", host, exc)
+        return host, None
+
+    switch_state = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(target_hosts))) as pool:
+        for host, state in pool.map(_fetch_one, target_hosts):
+            if state is not None:
+                switch_state[host] = state
+
+    # Write current switch state so the shell script can use it for cleanup
+    try:
+        os.makedirs(os.path.dirname(current_config_path), exist_ok=True)
+        with open(current_config_path, "w", encoding="utf-8") as f:
+            json.dump(switch_state, f, indent=2)
+        logger.info("Current switch state written to %s", current_config_path)
+    except Exception as exc:
+        logger.exception("Failed to write current switch state to %s: %s", current_config_path, exc)
+        return False
+
+    # ------------------------------------------------------------------
+    # Step 3: Run baseline script on target switches in parallel
+    # ------------------------------------------------------------------
     timeout = int(os.getenv('ACL_BASELINE_TIMEOUT', '180'))
 
-    for host in switch_hosts:
+    def _push_one(host):
         env = _make_script_env(host)
-
-        # Make key paths available to the script
         env['ACL_BASELINE_SCRIPT'] = script_path
         env['HP5130_POLICY_PATH'] = policy_path
         env['HP5130_CURRENT_CONFIG_PATH'] = current_config_path
-        env['POLICY_JSON'] = policy_path  # backward compatibility
+        env['POLICY_JSON'] = policy_path
 
         try:
             result = subprocess.run(
@@ -463,12 +552,10 @@ def reset_acl_baseline() -> bool:
                 (exc.stdout or '').strip() or '<empty>',
                 (exc.stderr or '').strip() or '<empty>',
             )
-            all_ok = False
-            continue
+            return host, False
         except Exception as exc:
             logger.exception("ACL baseline failed to launch for %s: %s", host, exc)
-            all_ok = False
-            continue
+            return host, False
 
         if result.returncode != 0:
             logger.error(
@@ -478,18 +565,39 @@ def reset_acl_baseline() -> bool:
                 (result.stderr or '').strip() or '<empty>',
                 (result.stdout or '').strip() or '<empty>',
             )
-            all_ok = False
-        else:
-            logger.info(
-                "ACL/PBR baseline pushed to %s using policy %s",
-                host,
-                policy_path,
-            )
-            # Debug output (only shown when LOG_LEVEL=DEBUG)
-            if result.stdout:
-                logger.debug("Switch stdout from %s:\n%s", host, result.stdout.strip())
-            if result.stderr:
-                logger.debug("Switch stderr from %s:\n%s", host, result.stderr.strip())
+            return host, False
+
+        logger.info(
+            "ACL/PBR baseline pushed to %s using policy %s",
+            host,
+            policy_path,
+        )
+        if result.stdout:
+            logger.debug("Switch stdout from %s:\n%s", host, result.stdout.strip())
+        if result.stderr:
+            logger.debug("Switch stderr from %s:\n%s", host, result.stderr.strip())
+        return host, True
+
+    all_ok = True
+    succeeded_hosts = []
+    with ThreadPoolExecutor(max_workers=max(1, len(target_hosts))) as pool:
+        futures = [pool.submit(_push_one, host) for host in target_hosts]
+        for fut in as_completed(futures):
+            host, ok = fut.result()
+            if ok:
+                succeeded_hosts.append(host)
+            else:
+                all_ok = False
+
+    if succeeded_hosts:
+        for host in succeeded_hosts:
+            stored_fps[host] = fingerprint
+        try:
+            Setting.set_value('acl_baseline_fingerprints', json.dumps(stored_fps))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning("Failed to persist acl_baseline_fingerprints: %s", exc)
 
     return all_ok
 

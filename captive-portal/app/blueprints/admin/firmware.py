@@ -486,6 +486,16 @@ def stream(action):
     session.pop('firmware_preflight_approved', None)
     session.pop('firmware_preflight_hash', None)
 
+    # Release the SQLAlchemy transaction opened by Flask-Login's load_user()
+    # (SELECT ... FROM admins). Without this, stream_with_context() keeps that
+    # session idle-in-transaction for the whole SSE stream, deadlocking any
+    # migration script that runs ALTER TABLE admins.
+    try:
+        from extensions import db
+        db.session.remove()
+    except Exception:
+        pass
+
     def generate():
         git_repo_dir = os.environ['GIT_REPO_DIR']
         script_env   = dict(os.environ)

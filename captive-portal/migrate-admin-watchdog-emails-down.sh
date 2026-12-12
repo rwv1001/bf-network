@@ -3,6 +3,8 @@
 set -e
 
 psql "$DATABASE_URL" <<'SQL'
+SET lock_timeout = '15s';
+
 ALTER TABLE admins
     DROP COLUMN IF EXISTS receive_watchdog_emails;
 SQL

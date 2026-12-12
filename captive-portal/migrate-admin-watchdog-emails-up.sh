@@ -4,8 +4,7 @@
 set -e
 
 psql "$DATABASE_URL" -v admin_email="${ADMIN_EMAIL:-}" <<'SQL'
-ALTER TABLE admins
-    ADD COLUMN IF NOT EXISTS receive_watchdog_emails BOOLEAN NOT NULL DEFAULT FALSE;
+SET lock_timeout = '15s';
 
 SELECT set_config('bf.admin_email', :'admin_email', false);
 
@@ -14,6 +13,17 @@ DECLARE
     enabled_count INTEGER;
     default_email TEXT := LOWER(TRIM(COALESCE(current_setting('bf.admin_email', true), '')));
 BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'admins'
+           AND column_name = 'receive_watchdog_emails'
+    ) THEN
+        ALTER TABLE admins
+            ADD COLUMN receive_watchdog_emails BOOLEAN NOT NULL DEFAULT FALSE;
+    END IF;
+
     SELECT COUNT(*) INTO enabled_count
       FROM admins
      WHERE receive_watchdog_emails = TRUE;

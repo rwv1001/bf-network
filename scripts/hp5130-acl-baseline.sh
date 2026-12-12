@@ -139,6 +139,7 @@ def parse_visible(value):
 # ------------------------------------------------------------------
 existing_pbrs = set()
 existing_nqas = set()
+existing_acl_3001_rules = set()
 
 if current_config_path and os.path.isfile(current_config_path):
     try:
@@ -147,6 +148,12 @@ if current_config_path and os.path.isfile(current_config_path):
         for host_state in switch_state.values():
             existing_pbrs.update(host_state.get("pbr_names", []))
             existing_nqas.update(host_state.get("nqa_names", []))
+        host_state = switch_state.get(switch_host) or {}
+        for rid in host_state.get("acl_3001_rules", []):
+            try:
+                existing_acl_3001_rules.add(int(rid))
+            except (TypeError, ValueError):
+                pass
     except Exception as e:
         print(f"# Warning: Could not load current switch state: {e}", file=sys.stderr)
 
@@ -258,7 +265,9 @@ for old_nqa in existing_nqas:
 # Matching traffic is not policy-routed, so inter-VLAN/local traffic follows
 # normal routing and then VLAN isolation ACLs decide what is allowed.
 # -------------------------------------------------------------------------
-emit("undo acl advanced 3001")
+# Update ACL 3001 in place (never `undo acl advanced 3001`): deleting 3001
+# briefly drops PBR's local-traffic bypass so LAN -> Pi-hole DNS queries get
+# policy-routed out the ISP uplink while the ACL is being rebuilt.
 emit("acl advanced 3001")
 emit(" description PBR-local-traffic-normal-routing")
 
@@ -268,7 +277,9 @@ emit(" description PBR-local-traffic-normal-routing")
 # ACLs still decide what is allowed after normal routing.
 lan_dst = f"{lan_net.network_address} {lan_net.hostmask}"
 lan_src = f"{lan_net.network_address} {lan_net.hostmask}"
-emit(f" rule 10 permit ip source {lan_src} destination {lan_dst}")
+desired_3001_rules = {
+    10: f"permit ip source {lan_src} destination {lan_dst}",
+}
 rule = 20
 isp_subnets = []
 for router in routers:
@@ -278,11 +289,16 @@ for router in routers:
     dst, dst_wc, _ = wildcard(rnet)
     isp_subnets.append(f"{dst} {dst_wc}")
 for subnet in isp_subnets:
-    emit(f" rule {rule} permit ip source {lan_src} destination {subnet}")
+    desired_3001_rules[rule] = f"permit ip source {lan_src} destination {subnet}"
     rule += 10
 for subnet in isp_subnets:
-    emit(f" rule {rule} permit ip source {subnet} destination {lan_dst}")
+    desired_3001_rules[rule] = f"permit ip source {subnet} destination {lan_dst}"
     rule += 10
+
+for rid, body in sorted(desired_3001_rules.items()):
+    emit(f" rule {rid} {body}")
+for stale_rid in sorted(existing_acl_3001_rules - set(desired_3001_rules)):
+    emit(f" undo rule {stale_rid}")
 
 emit("quit")
 
