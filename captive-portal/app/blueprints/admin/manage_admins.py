@@ -25,6 +25,7 @@ import logging
 import os
 import secrets
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from flask import (
     Blueprint, flash, redirect, render_template, request, session, url_for,
@@ -79,11 +80,28 @@ def sync_watchdog_recipients(file_path: str = None) -> list:
 # Login / logout
 # ---------------------------------------------------------------------------
 
+def _get_safe_next_url(raw_next):
+    """Return raw_next if it is a safe same-origin relative path, else None."""
+    if not raw_next:
+        return None
+    candidate = str(raw_next).strip()
+    if not candidate or '\r' in candidate or '\n' in candidate or '\\' in candidate:
+        return None
+    if not candidate.startswith('/') or candidate.startswith('//'):
+        return None
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc:
+        return None
+    return candidate
+
+
 @manage_admins_bp.route('/login', methods=['GET', 'POST'])
 @limiter.limit("5 per minute")
 def login():
+    next_url = _get_safe_next_url(request.form.get('next') or request.args.get('next'))
+
     if current_user and current_user.is_authenticated:
-        return redirect(url_for('admin.dashboard.index'))
+        return redirect(next_url or url_for('admin.dashboard.index'))
 
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
@@ -103,6 +121,10 @@ def login():
             if admin.mfa_enabled and admin.mfa_secret:
                 logger.info("[LOGIN] → Taking MFA path")
                 session['mfa_admin_id'] = admin.id
+                if next_url:
+                    session['post_login_next'] = next_url
+                else:
+                    session.pop('post_login_next', None)
                 session.permanent = True
                 session.modified = True
                 logger.info(f"[LOGIN] Redirecting to mfa_verify. Session keys: {list(session.keys())}")
@@ -110,17 +132,18 @@ def login():
 
             # Normal login (no MFA)
             logger.info("[LOGIN] → Normal login (no MFA)")
+            session.pop('post_login_next', None)
             admin.last_login = datetime.utcnow()
             db.session.commit()
             login_user(make_admin_user(admin))
-            return redirect(url_for('admin.dashboard.index'))
+            return redirect(next_url or url_for('admin.dashboard.index'))
 
         else:
             logger.info("[LOGIN] Password incorrect or admin not found")
             flash('Invalid credentials', 'error')
-            return render_template('admin_login.html')
+            return render_template('admin_login.html', next_url=next_url)
 
-    return render_template('admin_login.html')
+    return render_template('admin_login.html', next_url=next_url)
 
 
 @manage_admins_bp.route('/logout')
@@ -395,11 +418,12 @@ def mfa_verify():
         totp = pyotp.TOTP(admin.mfa_secret)
         if totp.verify(code, valid_window=1):
             session.pop('mfa_admin_id', None)
+            next_url = _get_safe_next_url(session.pop('post_login_next', None))
             admin.last_login = datetime.utcnow()
             db.session.commit()
             login_user(make_admin_user(admin))
             logger.info("Admin '%s' logged in with MFA", admin.username)
-            return redirect(url_for('admin.dashboard.index'))
+            return redirect(next_url or url_for('admin.dashboard.index'))
         else:
             flash('Invalid verification code. Please try again.', 'error')
             return render_template('admin_mfa_verify.html')

@@ -193,5 +193,97 @@ class WatchdogAdminRecipientTests(TestCase):
             self.assertEqual(resolved_missing, ['fallback@example.com'])
 
 
+from urllib.parse import urlsplit
+from datetime import datetime
+import sys
+
+
+class AdminLoginNextRedirectTests(TestCase):
+    def test_safe_next_url_accepts_relative_and_rejects_open_redirects(self):
+        fn = extract_function(MANAGE_ADMINS_PY, '_get_safe_next_url', {'urlsplit': urlsplit})
+        self.assertEqual(fn('/admin/approve-request/abc123'), '/admin/approve-request/abc123')
+        self.assertEqual(fn('/admin/approve-request/abc?x=1'), '/admin/approve-request/abc?x=1')
+        self.assertIsNone(fn(None))
+        self.assertIsNone(fn(''))
+        self.assertIsNone(fn('https://evil.example/admin'))
+        self.assertIsNone(fn('//evil.example/admin'))
+        self.assertIsNone(fn('/\\evil.example/admin'))
+        self.assertIsNone(fn('javascript:alert(1)'))
+        self.assertIsNone(fn('/admin\r\nSet-Cookie: a=b'))
+
+    def test_login_and_mfa_preserve_next_redirect(self):
+        safe_next = extract_function(MANAGE_ADMINS_PY, '_get_safe_next_url', {'urlsplit': urlsplit})
+
+        class FakeSession(dict):
+            permanent = False
+            modified = False
+
+        admin = SimpleNamespace(
+            id=7,
+            username='alice',
+            mfa_enabled=True,
+            mfa_secret='JBSWY3DPEHPK3PXP',
+            last_login=None,
+            check_password=lambda pw: pw == 'secret',
+        )
+        sess = FakeSession()
+        logged_in = []
+
+        class FakeAdmin:
+            query = SimpleNamespace(
+                filter_by=lambda **kw: SimpleNamespace(first=lambda: admin if kw.get('username') == 'alice' else None),
+                get=lambda aid: admin if aid == 7 else None,
+            )
+
+        req_login = SimpleNamespace(
+            method='POST',
+            form={'username': 'alice', 'password': 'secret', 'next': '/admin/approve-request/tok99'},
+            args={},
+        )
+        common = {
+            'logger': logging.getLogger('test_login_next'),
+            'datetime': datetime,
+            'Admin': FakeAdmin,
+            'db': SimpleNamespace(session=SimpleNamespace(commit=lambda: None)),
+            'session': sess,
+            'current_user': SimpleNamespace(is_authenticated=False),
+            'make_admin_user': lambda a: a,
+            'login_user': lambda u: logged_in.append(u.username),
+            'flash': lambda *a, **kw: None,
+            'render_template': lambda tpl, **kw: ('render', tpl, kw),
+            'redirect': lambda url: ('redirect', url),
+            'url_for': lambda ep, **kw: f'/{ep}',
+            '_get_safe_next_url': safe_next,
+        }
+
+        login_fn = extract_function(MANAGE_ADMINS_PY, 'login', {**common, 'request': req_login})
+        r1 = login_fn()
+        self.assertEqual(r1, ('redirect', '/admin.manage_admins.mfa_verify'))
+        self.assertEqual(sess.get('post_login_next'), '/admin/approve-request/tok99')
+
+        req_mfa = SimpleNamespace(method='POST', form={'code': '123456'}, args={})
+        saved_pyotp = sys.modules.get('pyotp')
+        sys.modules['pyotp'] = SimpleNamespace(
+            TOTP=lambda s: SimpleNamespace(verify=lambda code, valid_window=1: code == '123456')
+        )
+        try:
+            mfa_fn = extract_function(MANAGE_ADMINS_PY, 'mfa_verify', {**common, 'request': req_mfa})
+            r2 = mfa_fn()
+        finally:
+            if saved_pyotp is None:
+                sys.modules.pop('pyotp', None)
+            else:
+                sys.modules['pyotp'] = saved_pyotp
+
+        self.assertEqual(r2, ('redirect', '/admin/approve-request/tok99'))
+        self.assertNotIn('post_login_next', sess)
+        self.assertEqual(logged_in, ['alice'])
+
+        # Non-MFA login also redirects straight to next_url
+        admin.mfa_enabled = False
+        r3 = login_fn()
+        self.assertEqual(r3, ('redirect', '/admin/approve-request/tok99'))
+
+
 if __name__ == '__main__':
     main()

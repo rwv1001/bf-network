@@ -137,7 +137,8 @@ def permission_required(permission):
         @wraps(f)
         def decorated_function(*args, **kwargs):
             if not current_user.is_authenticated:
-                return redirect(url_for('admin.manage_admins.login'))
+                next_target = request.full_path.rstrip('?') if request.query_string else request.path
+                return redirect(url_for('admin.manage_admins.login', next=next_target))
 
             _perm_map = {
                 'manage_users':        (current_user.can_manage_users,        'manage users and devices'),
