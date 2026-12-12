@@ -452,10 +452,10 @@ document.getElementById('assignDeviceModal').addEventListener('click', function(
 });
 </script>
 
-<!-- Reassign Device Modal -->
+<!-- Edit Device Modal -->
 <div id="reassignDeviceModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; overflow: auto;">
     <div style="background: white; max-width: 480px; margin: 50px auto; padding: 30px; border-radius: 5px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);">
-        <h3 style="margin-top: 0;">Reassign Device</h3>
+        <h3 style="margin-top: 0;">Edit Device</h3>
         <form method="post" id="reassignDeviceForm">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div style="margin-bottom: 15px;">
@@ -493,20 +493,29 @@ document.getElementById('assignDeviceModal').addEventListener('click', function(
                        placeholder="e.g. Photocopier"
                        style="width: 100%; padding: 8px; border: 1px solid #ddd; box-sizing: border-box;">
             </div>
+            <div style="margin-bottom: 15px;">
+                <label for="reassignExpiryDate" style="display: block; margin-bottom: 5px; font-weight: bold;">Device expiry date</label>
+                <input type="date" name="expiry_date" id="reassignExpiryDate"
+                       style="width: 100%; padding: 8px; border: 1px solid #ddd; box-sizing: border-box;">
+                <small style="color: #666; font-size: 12px; display: block; margin-top: 4px;">
+                    Leave blank for no per-device expiry (falls back to user or user+VLAN expiry if set).
+                </small>
+            </div>
             <div style="display: flex; gap: 10px; margin-top: 20px;">
-                <button type="submit" class="btn">Reassign</button>
+                <button type="submit" class="btn">Save Changes</button>
                 <button type="button" onclick="hideReassignDeviceForm()" class="btn" style="background: #999;">Cancel</button>
             </div>
         </form>
     </div>
 </div>
 <script>
-function showReassignDeviceForm(deviceId, mac, currentVlan, ownerValue, connectionType, deviceName) {
+function showReassignDeviceForm(deviceId, mac, currentVlan, ownerValue, connectionType, deviceName, expiryDate) {
     document.getElementById('reassignMacAddress').value = mac;
     document.getElementById('reassignDeviceForm').action = '/admin/device/' + deviceId + '/reassign';
     document.getElementById('reassignDeviceForm').dataset.deviceId = String(deviceId);
     document.getElementById('reassignOwner').value = ownerValue || '';
     document.getElementById('reassignDeviceName').value = deviceName || '';
+    document.getElementById('reassignExpiryDate').value = expiryDate || '';
     var vlanSelect = document.getElementById('reassignVlanId');
     vlanSelect.value = currentVlan ? String(currentVlan) : '';
     var isWired = (connectionType === 'wired');
@@ -531,7 +540,8 @@ document.addEventListener('click', function (e) {
         btn.dataset.vlan || '',
         btn.dataset.owner || '',
         btn.dataset.connection || '',
-        btn.dataset.name || ''
+        btn.dataset.name || '',
+        btn.dataset.expiry || ''
     );
 });
 function hideReassignDeviceForm() {
@@ -551,7 +561,7 @@ document.getElementById('reassignDeviceForm').addEventListener('submit', functio
     .then(function (data) {
         btn.disabled = false;
         if (!data.ok) {
-            alert(data.error || 'Reassign failed');
+            alert(data.error || 'Update failed');
             return;
         }
         var row = document.getElementById('device-row-' + data.device_id);
@@ -571,13 +581,14 @@ document.getElementById('reassignDeviceForm').addEventListener('submit', functio
                 reBtn.dataset.vlan = String(data.vlan || '');
                 reBtn.dataset.owner = data.owner_value || '';
                 reBtn.dataset.name = data.device_name || '';
+                reBtn.dataset.expiry = data.expiry_date || '';
             }
         }
         hideReassignDeviceForm();
     })
     .catch(function (err) {
         btn.disabled = false;
-        alert('Reassign failed: ' + err);
+        alert('Update failed: ' + err);
     });
 });
 document.getElementById('reassignDeviceModal').addEventListener('click', function(e) {

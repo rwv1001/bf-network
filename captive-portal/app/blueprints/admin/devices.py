@@ -278,6 +278,8 @@ def reassign_device(device_id):
     owner_raw = (request.form.get('owner') or '').strip()
     vlan_raw = (request.form.get('vlan_id') or '').strip()
     name = (request.form.get('device_name') or '').strip()
+    has_expiry_field = 'expiry_date' in request.form
+    expiry_raw = (request.form.get('expiry_date') or '').strip()
     want_json = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
 
     def _fail(msg):
@@ -286,8 +288,19 @@ def reassign_device(device_id):
         flash(msg, 'error')
         return redirect(url_for('admin.dashboard.index'))
 
-    if not owner_raw and not vlan_raw and not name:
-        return _fail('Select a new owner, VLAN, and/or device type.')
+    new_expiry = None
+    expiry_changed = False
+    if has_expiry_field:
+        if expiry_raw:
+            try:
+                new_expiry = datetime.strptime(expiry_raw, '%Y-%m-%d').date()
+            except ValueError:
+                return _fail('Invalid expiry date (expected YYYY-MM-DD).')
+        if new_expiry != getattr(device, 'expiry_date', None):
+            expiry_changed = True
+
+    if not owner_raw and not vlan_raw and not name and not expiry_changed:
+        return _fail('Select a new owner, VLAN, device type, and/or expiry date.')
 
     changed = []
     new_user = None
@@ -352,6 +365,10 @@ def reassign_device(device_id):
         device.device_name = name
         changed.append(f'type {name}')
 
+    if expiry_changed:
+        device.expiry_date = new_expiry
+        changed.append(f'expiry {new_expiry.isoformat()}' if new_expiry else 'expiry cleared')
+
     db.session.commit()
 
     if new_user:
@@ -401,6 +418,7 @@ def reassign_device(device_id):
         'owner_name': owner_name,
         'owner_email': owner_email,
         'owner_value': owner_value,
+        'expiry_date': device.expiry_date.isoformat() if getattr(device, 'expiry_date', None) else '',
         'message': f'Device {device.mac_address} updated ({", ".join(changed)}).',
     }
     if want_json:

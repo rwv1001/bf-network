@@ -160,6 +160,56 @@ class DeviceExpiryScopeTests(TestCase):
         self.assertIn('device expiry', expired_macs['aa:03'])
         self.assertIn('user+VLAN 40 expiry', expired_macs['aa:04'])
 
+    def test_edit_device_sets_and_clears_expiry_date(self):
+        from datetime import datetime
+        import logging
+
+        devices_py = ROOT / 'captive-portal/app/blueprints/admin/devices.py'
+        dev = SimpleNamespace(
+            id=5, mac_address='aa:bb:cc:dd:ee:05', device_name='Laptop',
+            assigned_vlan=40, current_vlan=40, connection_type='wifi', is_wired=False,
+            registration_status='registered', stale=False, user=None, admin=None,
+            expiry_date=None,
+        )
+        form = {'owner': '', 'vlan_id': '', 'device_name': '', 'expiry_date': '2026-12-31'}
+        bindings = {
+            'datetime': datetime,
+            'logger': logging.getLogger('test_edit_dev'),
+            'Device': SimpleNamespace(query=SimpleNamespace(get_or_404=lambda i: dev)),
+            'User': SimpleNamespace(query=SimpleNamespace(get=lambda i: None)),
+            'Admin': SimpleNamespace(query=SimpleNamespace(get=lambda i: None)),
+            'db': SimpleNamespace(session=SimpleNamespace(commit=lambda: None)),
+            'request': SimpleNamespace(form=form, headers={'X-Requested-With': 'XMLHttpRequest'}),
+            'jsonify': lambda p: p,
+            'flash': lambda *a, **kw: None,
+            'redirect': lambda u: u,
+            'url_for': lambda e, **kw: f'/{e}',
+            'get_active_ownership': lambda mac: None,
+            'close_ownership': lambda *a, **kw: None,
+            'open_ownership': lambda *a, **kw: None,
+            'central_client': SimpleNamespace(
+                queue_device_reassigned=lambda *a: None,
+                queue_device_vlan_changed=lambda *a: None,
+            ),
+            '_get_kea': lambda: None,
+            'send_coa_change': lambda *a: None,
+            '_replug_switch_port_for_mac': lambda *a: None,
+        }
+        reassign_fn = extract_function(devices_py, 'reassign_device', bindings)
+
+        # Set expiry date only
+        res1 = reassign_fn(5)
+        self.assertTrue(res1['ok'])
+        self.assertEqual(dev.expiry_date, date(2026, 12, 31))
+        self.assertEqual(res1['expiry_date'], '2026-12-31')
+
+        # Clear expiry date only
+        form['expiry_date'] = ''
+        res2 = reassign_fn(5)
+        self.assertTrue(res2['ok'])
+        self.assertIsNone(dev.expiry_date)
+        self.assertEqual(res2['expiry_date'], '')
+
 
 if __name__ == '__main__':
     main()

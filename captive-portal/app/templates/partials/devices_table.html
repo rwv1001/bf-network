@@ -156,7 +156,8 @@
                         data-vlan="{{ device.assigned_vlan or device.current_vlan or '' }}"
                         data-owner="{% if admin %}admin:{{ admin.id }}{% elif user %}user:{{ user.id }}{% endif %}"
                         data-connection="{{ device.connection_type or '' }}"
-                        data-name="{{ device.device_name or '' }}">Reassign</button>
+                        data-name="{{ device.device_name or '' }}"
+                        data-expiry="{{ device.expiry_date.isoformat() if device.expiry_date else '' }}">Edit</button>
                 {% endif %}
                 {% if device.registration_status == 'registered' %}
                 <button type="button" onclick="showFixedIpDialog({{ device.id }}, '{{ device.mac_address }}', '{{ device.fixed_ip or '' }}', {{ device.current_vlan or 0 }}, '{{ device.ip_address or '' }}')"
