@@ -46,6 +46,83 @@ def _run_firmware_script(action, extra_args=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
 
 
+def _reattach_head_if_at_latest(git_repo_dir, target_hash, status):
+    """Reattach HEAD to the upstream tracking branch when at the latest commit.
+
+    Uses git plumbing (update-ref + symbolic-ref) so the working tree and index
+    are never modified, and refuses to move the local branch if it contains
+    unpushed/diverged commits.
+
+    Returns (reattached: bool, message: str).
+    """
+    latest_full = (status or {}).get('latest_full') or ''
+    if not target_hash or not latest_full or target_hash != latest_full:
+        return False, ''
+
+    def _git(*args):
+        return subprocess.run(
+            ['git', '-C', git_repo_dir, *args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    upstream_ref = (status or {}).get('upstream_ref') or ''
+    upstream_branch = (status or {}).get('upstream_branch') or ''
+
+    if not upstream_branch:
+        sym = _git('symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD')
+        if sym.returncode == 0 and sym.stdout.strip().startswith('origin/'):
+            upstream_ref = sym.stdout.strip()
+            upstream_branch = upstream_ref[len('origin/'):]
+        elif _git('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main').returncode == 0:
+            upstream_ref = 'origin/main'
+            upstream_branch = 'main'
+
+    if not upstream_branch or upstream_branch == 'HEAD':
+        return False, 'Skipped reattaching HEAD: could not determine upstream branch.'
+
+    if not upstream_ref:
+        upstream_ref = f'origin/{upstream_branch}'
+
+    head_res = _git('rev-parse', '--verify', '--quiet', 'HEAD')
+    upstream_res = _git('rev-parse', '--verify', '--quiet', upstream_ref)
+    if (
+        head_res.returncode != 0
+        or upstream_res.returncode != 0
+        or head_res.stdout.strip() != target_hash
+        or upstream_res.stdout.strip() != target_hash
+    ):
+        return False, f'Skipped reattaching HEAD: HEAD is not at {upstream_ref}.'
+
+    local_ref = f'refs/heads/{upstream_branch}'
+    cur_sym = _git('symbolic-ref', '--quiet', 'HEAD')
+    if cur_sym.returncode == 0 and cur_sym.stdout.strip() == local_ref:
+        return True, f'HEAD is already attached to {upstream_branch}.'
+
+    if _git('rev-parse', '--verify', '--quiet', local_ref).returncode == 0:
+        anc = _git('merge-base', '--is-ancestor', local_ref, target_hash)
+        if anc.returncode != 0:
+            return (
+                False,
+                f'WARNING: Local branch {upstream_branch} has diverged from '
+                f'{upstream_ref} — leaving HEAD detached to preserve local commits.',
+            )
+
+    upd = _git('update-ref', local_ref, target_hash)
+    if upd.returncode != 0:
+        err = (upd.stderr or upd.stdout).strip()
+        return False, f'WARNING: Could not update branch {upstream_branch}: {err}'
+
+    sym_set = _git('symbolic-ref', 'HEAD', local_ref)
+    if sym_set.returncode != 0:
+        err = (sym_set.stderr or sym_set.stdout).strip()
+        return False, f'WARNING: Could not reattach HEAD to {upstream_branch}: {err}'
+
+    # Best-effort upstream tracking setup; non-fatal if remote ref differs
+    _git('branch', f'--set-upstream-to={upstream_ref}', upstream_branch)
+
+    return True, f'Reattached HEAD to {upstream_branch} ({target_hash[:7]}).'
+
+
 
 def _load_commit_manifest(tree_hash, file_hash):
     if not tree_hash or not file_hash:
@@ -449,6 +526,9 @@ def stream(action):
                     yield emit("ERROR: git checkout failed — aborting.")
                     yield emit("__EXIT__:1")
                     return
+                _, reattach_msg = _reattach_head_if_at_latest(git_repo_dir, next_hash, status)
+                if reattach_msg:
+                    yield emit(reattach_msg)
                 yield emit("")
 
                 manifest = _load_commit_manifest(next_hash, status.get('current_full'))
@@ -626,6 +706,10 @@ def stream(action):
                     yield emit(f'ERROR: Could not save stack reminder: {exc}')
                     yield emit('__EXIT__:1')
                     return
+
+                _, reattach_msg = _reattach_head_if_at_latest(git_repo_dir, latest_hash, status)
+                if reattach_msg:
+                    yield emit(reattach_msg)
 
                 yield emit("")
                 yield emit("=" * 50)

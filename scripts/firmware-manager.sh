@@ -68,12 +68,23 @@ _cmd_status() {
     timeout 20 git -C "$GIT_REPO_DIR" fetch --quiet origin 2>/dev/null || true
 
     UPSTREAM=""
+    UPSTREAM_BRANCH=""
     for ref in origin/main origin/HEAD; do
         if git -C "$GIT_REPO_DIR" rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
             UPSTREAM="$ref"
             break
         fi
     done
+
+    if [[ "$UPSTREAM" == "origin/HEAD" ]]; then
+        _sym=$(git -C "$GIT_REPO_DIR" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        if [[ "$_sym" == origin/* ]]; then
+            UPSTREAM="$_sym"
+            UPSTREAM_BRANCH="${_sym#origin/}"
+        fi
+    elif [[ "$UPSTREAM" == origin/* ]]; then
+        UPSTREAM_BRANCH="${UPSTREAM#origin/}"
+    fi
 
     CURRENT_FULL=$(_full HEAD)
     CURRENT_SHORT=$(_short HEAD)
@@ -156,6 +167,8 @@ _cmd_status() {
   "back_dirs":      $BACK_DIRS_JSON,
   "latest_dirs":    $LATEST_DIRS_JSON,
   "commits_ahead":  $COMMITS_AHEAD_JSON,
+  "upstream_ref":   "$(_json_str "$UPSTREAM")",
+  "upstream_branch":"$(_json_str "$UPSTREAM_BRANCH")",
   "repo_dir":       "$(_json_str "$GIT_REPO_DIR")"
 }
 JSON

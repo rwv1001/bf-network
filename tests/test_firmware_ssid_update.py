@@ -128,6 +128,7 @@ class FirmwareNoticeTests(TestCase):
             '_load_commit_manifest':lambda tree, old: manifests.get(old),
             '_materialize_migration_script':lambda *a:None,
             '_remove_env_vars':lambda keys:None,
+            '_reattach_head_if_at_latest':lambda *a: (True, 'Reattached HEAD to main (ccccccc).'),
             'subprocess':fake_subprocess,
             'record_step':self.mod.record_step,
             'record_fallback':self.mod.record_fallback,
