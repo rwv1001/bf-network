@@ -210,6 +210,22 @@ class DeviceExpiryScopeTests(TestCase):
         self.assertIsNone(dev.expiry_date)
         self.assertEqual(res2['expiry_date'], '')
 
+    def test_device_search_wildcards_and_cidr(self):
+        import ipaddress
+        dash_py = ROOT / 'captive-portal/app/blueprints/admin/dashboard.py'
+        like_fn = extract_function(dash_py, '_search_like_pattern', {})
+        cidr_fn = extract_function(dash_py, '_parse_search_cidr', {'ipaddress': ipaddress})
+
+        self.assertEqual(like_fn('10.7.11.*'), '10.7.11.%')
+        self.assertEqual(like_fn('10.7.11.?'), '10.7.11._')
+        self.assertEqual(like_fn('10.7.11.'), '%10.7.11.%')
+        self.assertEqual(like_fn('100%_test'), '%100\\%\\_test%')
+
+        self.assertEqual(cidr_fn('10.7.11.0/24'), '10.7.11.0/24')
+        self.assertEqual(cidr_fn('10.7.11.5/24'), '10.7.11.0/24')
+        self.assertIsNone(cidr_fn('10.7.11.*'))
+        self.assertIsNone(cidr_fn('not/a/cidr'))
+
 
 if __name__ == '__main__':
     main()

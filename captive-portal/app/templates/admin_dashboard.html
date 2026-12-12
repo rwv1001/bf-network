@@ -576,6 +576,14 @@ document.getElementById('reassignDeviceForm').addEventListener('submit', functio
             if (ownerCell && data.owner_name) ownerCell.textContent = data.owner_name;
             var emailCell = row.querySelector('.dev-email');
             if (emailCell && data.owner_email) emailCell.textContent = data.owner_email;
+            var expiryCell = row.querySelector('.dev-expiry');
+            if (expiryCell) {
+                if (data.effective_expiry) {
+                    expiryCell.innerHTML = data.effective_expiry + ' <span style="color:#666; font-size:11px;">(' + (data.effective_expiry_scope || 'device') + ')</span>';
+                } else {
+                    expiryCell.innerHTML = '<em style="color: #999;">Never</em>';
+                }
+            }
             var reBtn = row.querySelector('.reassign-btn');
             if (reBtn) {
                 reBtn.dataset.vlan = String(data.vlan || '');

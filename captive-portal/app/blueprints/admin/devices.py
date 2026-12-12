@@ -409,6 +409,29 @@ def reassign_device(device_id):
             owner_email = a.email or ''
             owner_value = f'admin:{a.id}'
 
+    effective_expiry = ''
+    effective_expiry_scope = ''
+    candidates = []
+    if getattr(device, 'expiry_date', None) is not None:
+        candidates.append((device.expiry_date, 'device'))
+    if own and getattr(own, 'user_id', None):
+        u_exp = User.query.get(own.user_id)
+        if u_exp and getattr(u_exp, 'expiry_date', None) is not None:
+            candidates.append((u_exp.expiry_date, 'user'))
+        vid = device.assigned_vlan or device.current_vlan
+        if vid is not None:
+            try:
+                from models import UserVlanExpiry
+                uve = UserVlanExpiry.query.filter_by(user_id=own.user_id, vlan_id=int(vid)).first()
+                if uve and uve.expiry_date is not None:
+                    candidates.append((uve.expiry_date, f'VLAN {vid}'))
+            except Exception:
+                pass
+    if candidates:
+        earliest, scope = min(candidates, key=lambda item: item[0])
+        effective_expiry = earliest.isoformat()
+        effective_expiry_scope = scope
+
     payload = {
         'ok': True,
         'device_id': device.id,
@@ -419,6 +442,8 @@ def reassign_device(device_id):
         'owner_email': owner_email,
         'owner_value': owner_value,
         'expiry_date': device.expiry_date.isoformat() if getattr(device, 'expiry_date', None) else '',
+        'effective_expiry': effective_expiry,
+        'effective_expiry_scope': effective_expiry_scope,
         'message': f'Device {device.mac_address} updated ({", ".join(changed)}).',
     }
     if want_json:

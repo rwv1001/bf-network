@@ -4,7 +4,7 @@
     <h2>&#128241; Registered Devices ({{ devices_total }})</h2>
 </div>
 <div class="section-pane-body">
-{{ table_controls('devices', devices_search, devices_per_page, 'Search devices...', devices_sort, devices_order) }}
+{{ table_controls('devices', devices_search, devices_per_page, 'Search MAC, IP (10.7.11.* or /24), name, VLAN, SSID...', devices_sort, devices_order) }}
 
 <div class="table-responsive">
 <table>
@@ -22,6 +22,7 @@
             {{ sort_th('devices', 'first_seen', 'First Seen', devices_sort, devices_order) }}
             {{ sort_th('devices', 'last_seen', 'Last Seen', devices_sort, devices_order) }}
             {{ sort_th('devices', 'current_vlan', 'VLAN', devices_sort, devices_order, title='Sort by the VLAN the device is on now') }}
+            {{ sort_th('devices', 'expiry_date', 'Expiry', devices_sort, devices_order) }}
             <th>Notes</th>
             <th>Actions</th>
         </tr>
@@ -108,6 +109,18 @@
                     Assigned: {% if _asn %}{{ _asn }}{% else %}<em style="color:#999;">—</em>{% endif %}
                 </div>
             </td>
+            <td class="dev-expiry" style="font-size: 12px; white-space: nowrap;">
+                {% set _exp = device_expiries.get(device.id) if device_expiries is defined else None %}
+                {% if _exp %}
+                    {{ _exp.date }} <span style="color:#666; font-size:11px;">({{ _exp.scope }})</span>
+                {% elif device.expiry_date %}
+                    {{ device.expiry_date.isoformat() }} <span style="color:#666; font-size:11px;">(device)</span>
+                {% elif user and user.expiry_date %}
+                    {{ user.expiry_date.isoformat() }} <span style="color:#666; font-size:11px;">(user)</span>
+                {% else %}
+                    <em style="color: #999;">Never</em>
+                {% endif %}
+            </td>
             <td style="font-size: 12px; max-width: 150px;">
                 {% if user and user.notes %}
                     <span title="{{ user.notes }}" style="cursor: help;">
@@ -167,7 +180,7 @@
             </td>
         </tr>
         {% else %}
-        <tr><td colspan="14" style="text-align:center; color:#666; padding:16px;">No matching devices.</td></tr>
+        <tr><td colspan="15" style="text-align:center; color:#666; padding:16px;">No matching devices.</td></tr>
         {% endfor %}
     </tbody>
 </table>

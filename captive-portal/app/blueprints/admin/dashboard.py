@@ -31,7 +31,7 @@ from sqlalchemy import text
 from extensions import db
 from models import (
     Admin, Device, DeviceOwnership, DomainPolicy, IPLease,
-    ISPRouter, RegistrationRequest, UnregisteredLease, User, VlanMapping,
+    ISPRouter, RegistrationRequest, UnregisteredLease, User, UserVlanExpiry, VlanMapping,
 )
 from core.auth import permission_required
 from core.device_utils import (
@@ -371,7 +371,30 @@ DEVICE_SORTS = {
     'first_seen':          lambda: Device.first_seen,
     'last_seen':           lambda: Device.last_seen,
     'current_vlan':        lambda: Device.current_vlan,
+    'expiry_date':         lambda: db.func.coalesce(Device.expiry_date, User.expiry_date),
 }
+
+
+def _search_like_pattern(term: str) -> str:
+    """Convert a user search string into a SQL ILIKE pattern.
+
+    Supports shell-style wildcards (`*` -> `%`, `?` -> `_`), e.g. `10.7.11.*`
+    becomes `10.7.11.%`. Plain terms without wildcards are substring-matched.
+    """
+    escaped = term.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    if '*' in escaped or '?' in escaped:
+        return escaped.replace('*', '%').replace('?', '_')
+    return f'%{escaped}%'
+
+
+def _parse_search_cidr(term: str):
+    """Return canonical IPv4 CIDR string if term is a valid CIDR (e.g. 10.7.11.0/24), else None."""
+    if '/' not in term:
+        return None
+    try:
+        return str(ipaddress.IPv4Network(term, strict=False))
+    except ValueError:
+        return None
 
 
 def _devices_context():
@@ -389,22 +412,102 @@ def _devices_context():
         .filter(DeviceOwnership.end_datetime.is_(None))
     )
     if search:
-        like = f'%{search}%'
-        query = query.filter(db.or_(
-            DeviceOwnership.mac_address.ilike(like),
-            Device.device_name.ilike(like),
-            Device.connection_type.ilike(like),
-            Device.registration_status.ilike(like),
-            User.email.ilike(like), User.first_name.ilike(like), User.last_name.ilike(like),
-            Admin.username.ilike(like), Admin.email.ilike(like),
-        ))
+        like = _search_like_pattern(search)
+        now_utc = datetime.utcnow()
+        active_ip_like = (
+            db.session.query(IPLease.id)
+            .filter(
+                IPLease.mac_address == DeviceOwnership.mac_address,
+                IPLease.lease_expiry > now_utc,
+                IPLease.ip_address.ilike(like, escape='\\'),
+            )
+            .exists()
+        )
+        clauses = [
+            DeviceOwnership.mac_address.ilike(like, escape='\\'),
+            active_ip_like,
+            Device.fixed_ip.ilike(like, escape='\\'),
+            Device.device_name.ilike(like, escape='\\'),
+            Device.connection_type.ilike(like, escape='\\'),
+            Device.registration_status.ilike(like, escape='\\'),
+            Device.ssid.ilike(like, escape='\\'),
+            Device.switch_iface.ilike(like, escape='\\'),
+            Device.switch_host.ilike(like, escape='\\'),
+            User.email.ilike(like, escape='\\'),
+            User.first_name.ilike(like, escape='\\'),
+            User.last_name.ilike(like, escape='\\'),
+            db.func.concat(
+                db.func.coalesce(User.first_name, ''), ' ',
+                db.func.coalesce(User.last_name, ''),
+            ).ilike(like, escape='\\'),
+            Admin.username.ilike(like, escape='\\'),
+            Admin.email.ilike(like, escape='\\'),
+        ]
+        # Allow searching by VLAN number (e.g. "11" or "vlan 11")
+        vlan_num = search[4:].strip() if search.startswith('vlan') else search
+        if vlan_num.isdigit():
+            vid = int(vlan_num)
+            clauses.append(Device.current_vlan == vid)
+            clauses.append(Device.assigned_vlan == vid)
+        # Allow CIDR subnet searches (e.g. "10.7.11.0/24")
+        cidr = _parse_search_cidr(search)
+        if cidr:
+            active_ip_cidr = (
+                db.session.query(IPLease.id)
+                .filter(
+                    IPLease.mac_address == DeviceOwnership.mac_address,
+                    IPLease.lease_expiry > now_utc,
+                    text(
+                        "(CASE WHEN ip_leases.ip_address ~ '^[0-9]+(\\.[0-9]+){3}$' "
+                        "THEN ip_leases.ip_address::inet <<= CAST(:search_cidr AS inet) ELSE FALSE END)"
+                    ).bindparams(search_cidr=cidr),
+                )
+                .exists()
+            )
+            clauses.append(active_ip_cidr)
+            clauses.append(text(
+                "(CASE WHEN devices.fixed_ip ~ '^[0-9]+(\\.[0-9]+){3}$' "
+                "THEN devices.fixed_ip::inet <<= CAST(:search_cidr_f AS inet) ELSE FALSE END)"
+            ).bindparams(search_cidr_f=cidr))
+        query = query.filter(db.or_(*clauses))
 
     query = _dash_order_by(query, DEVICE_SORTS[sort](), order, DeviceOwnership.id)
     devices, page, pages, total = _dash_paginate(query, page, per_page)
+
+    user_ids = {u.id for _, _, u, _ in devices if u is not None}
+    vlan_expiries = {}
+    if user_ids:
+        try:
+            for uve in UserVlanExpiry.query.filter(UserVlanExpiry.user_id.in_(user_ids)).all():
+                vlan_expiries[(uve.user_id, int(uve.vlan_id))] = uve.expiry_date
+        except Exception:
+            pass
+
+    device_expiries = {}
+    for _, dev, u, _ in devices:
+        if dev is None:
+            continue
+        candidates = []
+        dev_exp = getattr(dev, 'expiry_date', None)
+        if dev_exp is not None:
+            candidates.append((dev_exp, 'device'))
+        if u is not None and getattr(u, 'expiry_date', None) is not None:
+            candidates.append((u.expiry_date, 'user'))
+        if u is not None:
+            vid = dev.assigned_vlan or dev.current_vlan
+            if vid is not None:
+                uv_exp = vlan_expiries.get((u.id, int(vid)))
+                if uv_exp is not None:
+                    candidates.append((uv_exp, f'VLAN {vid}'))
+        if candidates:
+            earliest, scope = min(candidates, key=lambda item: item[0])
+            device_expiries[dev.id] = {'date': earliest.isoformat(), 'scope': scope}
+
     return dict(
         devices=devices, devices_page=page, devices_per_page=per_page,
         devices_pages=pages, devices_total=total,
         devices_search=search, devices_sort=sort, devices_order=order,
+        device_expiries=device_expiries,
     )
 
 
