@@ -345,6 +345,7 @@ def unregister_device(device: Device, commit: bool = True) -> None:
     device.confirmation_token = None
     device.confirmation_confirmed_at = None
     device.confirmation_deadline = None
+    device.expiry_date = None
     sync_registration_status(device)
 
     central_client.queue_device_unregistered(mac_address)
@@ -353,6 +354,49 @@ def unregister_device(device: Device, commit: bool = True) -> None:
         db.session.commit()
         from core.network import cleanup_orphan_hijack_rules
         cleanup_orphan_hijack_rules()
+
+
+def apply_approval_expiry(user, device, target_vlan, expiry_date, expiry_scope: str) -> str:
+    """Apply an admin-selected expiry date according to expiry_scope.
+
+    expiry_scope:
+      - 'user'      (default): applies to all devices owned by `user`
+      - 'device':              applies only to `device`
+      - 'user_vlan':           applies to all devices owned by `user` on `target_vlan`
+
+    Returns the normalized scope applied.
+    """
+    from models import UserVlanExpiry
+
+    scope = (expiry_scope or 'user').strip().lower()
+    if scope not in ('user', 'device', 'user_vlan'):
+        scope = 'user'
+
+    if scope == 'device':
+        device.expiry_date = expiry_date
+    elif scope == 'user_vlan':
+        device.expiry_date = None
+        if target_vlan is not None:
+            vlan_id = int(target_vlan)
+            existing = UserVlanExpiry.query.filter_by(
+                user_id=user.id, vlan_id=vlan_id
+            ).first()
+            if expiry_date is not None:
+                if existing:
+                    existing.expiry_date = expiry_date
+                else:
+                    db.session.add(UserVlanExpiry(
+                        user_id=user.id,
+                        vlan_id=vlan_id,
+                        expiry_date=expiry_date,
+                    ))
+            elif existing:
+                db.session.delete(existing)
+    else:  # 'user'
+        user.expiry_date = expiry_date
+        device.expiry_date = None
+
+    return scope
 
 
 # ---------------------------------------------------------------------------

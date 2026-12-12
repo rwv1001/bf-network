@@ -1,0 +1,32 @@
+{
+  "description": "Enforce device/user/user+VLAN expiry dates by automatically unregistering expired devices, and add expiry scope radio options (all user devices, just this device, or all user devices on the selected VLAN) to the admin approval page",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "migrate-device-expiry-up.sh",
+    "down": "migrate-device-expiry-down.sh",
+    "verify_up": [
+      {"type": "column", "table": "devices", "column": "expiry_date"},
+      {"type": "table", "name": "user_vlan_expiries"}
+    ],
+    "verify_down": [
+      {"type": "column_absent", "table": "devices", "column": "expiry_date"},
+      {"type": "table_absent", "name": "user_vlan_expiries"}
+    ]
+  },
+  "post_update": {
+    "description": "Restart the web container so the updated approval handlers and background expiry sweeper take effect.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Restart the web container after rolling back.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "notes": "Adds devices.expiry_date and user_vlan_expiries. Devices whose user, device, or user+VLAN expiry date has passed are automatically unregistered so the user must re-register to regain internet access."
+}

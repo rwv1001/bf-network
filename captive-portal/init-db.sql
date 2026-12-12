@@ -89,8 +89,20 @@ CREATE TABLE IF NOT EXISTS devices (
     assigned_vlan        INTEGER,
     ownership_validated  BOOLEAN,
     fixed_ip VARCHAR(45),
+    expiry_date DATE,
     stale BOOLEAN NOT NULL DEFAULT FALSE
 );
+
+CREATE TABLE IF NOT EXISTS user_vlan_expiries (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    vlan_id INTEGER NOT NULL,
+    expiry_date DATE NOT NULL,
+    updated_at TIMESTAMP DEFAULT NOW(),
+    CONSTRAINT uq_user_vlan_expiries_user_vlan UNIQUE (user_id, vlan_id)
+);
+CREATE INDEX IF NOT EXISTS ix_user_vlan_expiries_user_id ON user_vlan_expiries(user_id);
+CREATE INDEX IF NOT EXISTS ix_user_vlan_expiries_vlan_id ON user_vlan_expiries(vlan_id);
 
 CREATE INDEX IF NOT EXISTS idx_devices_mac ON devices(mac_address);
 CREATE INDEX IF NOT EXISTS idx_devices_registration_status ON devices(registration_status);

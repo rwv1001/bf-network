@@ -109,10 +109,22 @@ def create_app():
                 "ALTER TABLE admins ADD COLUMN IF NOT EXISTS "
                 "receive_watchdog_emails BOOLEAN NOT NULL DEFAULT FALSE"
             ))
+            db.session.execute(text(
+                "ALTER TABLE devices ADD COLUMN IF NOT EXISTS expiry_date DATE"
+            ))
+            db.session.execute(text(
+                "CREATE TABLE IF NOT EXISTS user_vlan_expiries ("
+                "id SERIAL PRIMARY KEY, "
+                "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+                "vlan_id INTEGER NOT NULL, "
+                "expiry_date DATE NOT NULL, "
+                "updated_at TIMESTAMP DEFAULT NOW(), "
+                "CONSTRAINT uq_user_vlan_expiries_user_vlan UNIQUE (user_id, vlan_id))"
+            ))
             db.session.commit()
         except Exception as exc:
             db.session.rollback()
-            logger.warning("Could not ensure admins.receive_watchdog_emails column: %s", exc)
+            logger.warning("Could not ensure startup schema columns/tables: %s", exc)
 
         if Admin.query.count() == 0:
             username = os.environ.get("PORTAL_ADMIN_USER", "admin")
@@ -335,6 +347,7 @@ def create_app():
 
     # ── Background threads ────────────────────────────────────────────────────
     from core.sweepers import (
+        start_device_expiry_sweeper,
         start_ip_lease_sweeper,
         start_switch_link_status_sweeper,
         start_vlan_capacity_sweeper,
@@ -349,6 +362,7 @@ def create_app():
     start_wifi_confirmation_sweeper(app)
     start_ip_lease_sweeper(app)
     start_vlan_capacity_sweeper(app)
+    start_device_expiry_sweeper(app)
     from core.ap_ingress_acl import start_ap_ingress_acl_reconciler
     start_ap_ingress_acl_reconciler(app)
     startup_switch_discovery(app)

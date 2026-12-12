@@ -894,3 +894,141 @@ def start_vlan_capacity_sweeper(app) -> None:
         daemon=True,
         name='vlan-capacity-sweep',
     ).start()
+
+
+# ---------------------------------------------------------------------------
+# Device / User / User-VLAN access expiry sweeper
+# ---------------------------------------------------------------------------
+
+def _find_expired_devices(
+    devices: list,
+    ownership_by_mac: dict,
+    users_by_id: dict,
+    vlan_expiries: dict,
+    today,
+) -> list:
+    """Return list of (device, reason) pairs whose access expiry has passed.
+
+    Expiry dates are inclusive (valid through expiry_date; revoked on expiry_date + 1).
+    Checks all three expiry scopes:
+      1. Device.expiry_date (per-device)
+      2. User.expiry_date (all devices of user)
+      3. UserVlanExpiry[(user_id, vlan_id)] (all devices of user on that VLAN)
+    """
+    expired = []
+    for dev in devices:
+        if getattr(dev, 'stale', False):
+            continue
+        is_registered = (
+            getattr(dev, 'registration_status', None) == 'registered'
+            or bool(getattr(dev, 'ownership_validated', False))
+        )
+        if not is_registered:
+            continue
+
+        dev_exp = getattr(dev, 'expiry_date', None)
+        if dev_exp is not None and dev_exp < today:
+            expired.append((dev, f'device expiry {dev_exp}'))
+            continue
+
+        owner = ownership_by_mac.get(getattr(dev, 'mac_address', None))
+        user_id = getattr(owner, 'user_id', None) if owner else None
+        user = users_by_id.get(user_id) if user_id is not None else None
+        if user is None:
+            continue
+
+        user_exp = getattr(user, 'expiry_date', None)
+        if user_exp is not None and user_exp < today:
+            expired.append((dev, f'user expiry {user_exp}'))
+            continue
+
+        vlan_id = getattr(dev, 'assigned_vlan', None) or getattr(dev, 'current_vlan', None)
+        if vlan_id is not None:
+            uv_exp = vlan_expiries.get((user_id, int(vlan_id)))
+            if uv_exp is not None and uv_exp < today:
+                expired.append((dev, f'user+VLAN {vlan_id} expiry {uv_exp}'))
+
+    return expired
+
+
+def _sweep_expired_device_access(app) -> None:
+    """Background thread: unregister devices whose user, device, or user+VLAN expiry has passed."""
+    interval = int(os.getenv('DEVICE_EXPIRY_SWEEP_INTERVAL', '300'))
+    time.sleep(25 + (os.getpid() % 10))
+
+    while True:
+        try:
+            with app.app_context():
+                from datetime import datetime, timezone
+                from zoneinfo import ZoneInfo
+                from sqlalchemy import text
+                from extensions import db
+                from models import Device, DeviceOwnership, User, UserVlanExpiry
+                from core.device_utils import unregister_device
+
+                try:
+                    lock_ok = db.session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(99043)")
+                    ).scalar()
+                    if not lock_ok:
+                        continue
+
+                    tz_name = os.getenv('TIMEZONE', 'Europe/London').strip() or 'Europe/London'
+                    try:
+                        tz = ZoneInfo(tz_name)
+                    except Exception:
+                        tz = ZoneInfo('Europe/London')
+                    today = datetime.now(timezone.utc).astimezone(tz).date()
+
+                    devices = Device.query.filter(
+                        Device.stale == False,  # noqa: E712
+                    ).all()
+                    ownerships = DeviceOwnership.query.filter(
+                        DeviceOwnership.end_datetime.is_(None)
+                    ).all()
+                    ownership_by_mac = {o.mac_address: o for o in ownerships}
+                    user_ids = {o.user_id for o in ownerships if o.user_id is not None}
+                    users_by_id = (
+                        {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
+                        if user_ids else {}
+                    )
+                    vlan_expiries = {
+                        (uve.user_id, int(uve.vlan_id)): uve.expiry_date
+                        for uve in UserVlanExpiry.query.all()
+                    }
+
+                    expired = _find_expired_devices(
+                        devices, ownership_by_mac, users_by_id, vlan_expiries, today
+                    )
+                    for dev, reason in expired:
+                        try:
+                            logger.info(
+                                "Access expired for device %s (%s) — unregistering so user must re-register",
+                                dev.mac_address, reason,
+                            )
+                            unregister_device(dev)
+                        except Exception as exc:
+                            db.session.rollback()
+                            logger.warning(
+                                "Failed to unregister expired device %s: %s",
+                                dev.mac_address, exc,
+                            )
+                finally:
+                    db.session.remove()
+        except Exception as exc:
+            logger.warning("Device expiry sweep failed: %s", exc)
+
+        heartbeat('device-expiry-sweep')
+        time.sleep(interval)
+
+
+def start_device_expiry_sweeper(app) -> None:
+    enabled = os.getenv('DEVICE_EXPIRY_SWEEP_ENABLED', 'true').strip().lower()
+    if enabled in {'0', 'false', 'no', 'off'}:
+        return
+    threading.Thread(
+        target=_sweep_expired_device_access,
+        args=(app,),
+        daemon=True,
+        name='device-expiry-sweep',
+    ).start()

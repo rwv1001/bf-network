@@ -110,9 +110,56 @@
         <label for="expiry_date">Expiry Date</label>
         <input type="date" id="expiry_date" name="expiry_date" value="{{ existing_user.expiry_date if existing_user and existing_user.expiry_date else '' }}">
         <small style="color: #666; font-size: 13px; display: block; margin-top: 5px;">
-            Leave blank for permanent access (no expiration)
+            Leave blank for permanent access (no expiration). Access remains valid through the selected date and is revoked the following day.
         </small>
     </div>
+
+    <div class="form-group" id="expiry_scope_group" style="display: none;">
+        <label>Expiry Applies To</label>
+        <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
+            <label style="font-weight: normal; display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                <input type="radio" name="expiry_scope" value="user" checked>
+                <span>All devices of this user</span>
+            </label>
+            <label style="font-weight: normal; display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                <input type="radio" name="expiry_scope" value="device">
+                <span>Just this device (<code style="font-family: monospace;">{{ request.mac_address }}</code>)</span>
+            </label>
+            <label style="font-weight: normal; display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                <input type="radio" name="expiry_scope" value="user_vlan">
+                <span>All devices of this user on the selected VLAN (<strong id="expiry_scope_vlan_label">selected VLAN</strong>)</span>
+            </label>
+        </div>
+    </div>
+
+    <script>
+    (function() {
+        var sel = document.getElementById('vlan_id');
+        var lbl = document.getElementById('expiry_scope_vlan_label');
+        var expInput = document.getElementById('expiry_date');
+        var scopeGroup = document.getElementById('expiry_scope_group');
+
+        function syncVlanLabel() {
+            if (!sel || !lbl) return;
+            var opt = sel.options[sel.selectedIndex];
+            lbl.textContent = (opt && opt.value) ? opt.text.trim() : 'selected VLAN';
+        }
+        function syncScopeVisibility() {
+            if (!expInput || !scopeGroup) return;
+            scopeGroup.style.display = (expInput.value && expInput.value.trim()) ? '' : 'none';
+        }
+
+        if (sel) {
+            sel.addEventListener('change', syncVlanLabel);
+            syncVlanLabel();
+        }
+        if (expInput) {
+            expInput.addEventListener('input', syncScopeVisibility);
+            expInput.addEventListener('change', syncScopeVisibility);
+            syncScopeVisibility();
+        }
+    })();
+    </script>
     
     <div class="form-group">
         <label for="notes">Notes</label>

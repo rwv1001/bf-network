@@ -168,6 +168,15 @@ def process_request(request_id):
             and detected_vlan != target_vlan
         )
 
+        expiry_date_str = request.form.get('expiry_date', '').strip()
+        expiry_date = (
+            datetime.strptime(expiry_date_str, '%Y-%m-%d').date()
+            if expiry_date_str else None
+        )
+        expiry_scope = (request.form.get('expiry_scope') or 'user').strip().lower()
+        if expiry_scope not in ('user', 'device', 'user_vlan'):
+            expiry_scope = 'user'
+
         existing_user = User.query.filter_by(email=reg_request.email).first()
         if existing_user:
             user = existing_user
@@ -179,18 +188,13 @@ def process_request(request_id):
                 datetime.strptime(begin_date_raw, '%Y-%m-%d').date()
                 if begin_date_raw else datetime.utcnow().date()
             )
-            expiry_date_str = request.form.get('expiry_date', '').strip()
-            expiry_date = (
-                datetime.strptime(expiry_date_str, '%Y-%m-%d').date()
-                if expiry_date_str else None
-            )
             user = User(
                 email=reg_request.email,
                 first_name=reg_request.first_name,
                 last_name=reg_request.last_name,
                 phone_number=reg_request.phone_number,
                 begin_date=begin_date,
-                expiry_date=expiry_date,
+                expiry_date=(expiry_date if expiry_scope == 'user' else None),
                 notes=notes,
                 created_by=current_user.username,
             )
@@ -222,6 +226,9 @@ def process_request(request_id):
 
         device.assigned_vlan = target_vlan
         device.ownership_validated = True
+
+        from core.device_utils import apply_approval_expiry
+        apply_approval_expiry(user, device, target_vlan, expiry_date, expiry_scope)
 
         existing_ownership = get_active_ownership(device.mac_address)
         if not existing_ownership or existing_ownership.user_id != user.id:

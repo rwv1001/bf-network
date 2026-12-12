@@ -133,6 +133,24 @@ class User(db.Model):
         return self.begin_date <= today <= self.expiry_date
 
 
+class UserVlanExpiry(db.Model):
+    """Per-user, per-VLAN expiry date (applies to all devices of user on vlan_id)."""
+    __tablename__ = 'user_vlan_expiries'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    vlan_id = db.Column(db.Integer, nullable=False, index=True)
+    expiry_date = db.Column(db.Date, nullable=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'vlan_id', name='uq_user_vlan_expiries_user_vlan'),
+    )
+
+    def __repr__(self):
+        return f'<UserVlanExpiry user={self.user_id} vlan={self.vlan_id} expiry={self.expiry_date}>'
+
+
 class Device(db.Model):
     """Registered network devices"""
     __tablename__ = 'devices'
@@ -168,6 +186,7 @@ class Device(db.Model):
     switch_iface_seen_at = db.Column(db.DateTime(timezone=True), nullable=True)
     switch_host = db.Column(db.String(50), nullable=True)  # Which switch this port is on, e.g. 10.6.99.27
     fixed_ip = db.Column(db.String(45), nullable=True)  # Admin-assigned fixed IP reservation
+    expiry_date = db.Column(db.Date, nullable=True)  # Optional per-device expiry date (inclusive)
     stale = db.Column(db.Boolean, nullable=False, default=False)  # Soft-deleted; hidden from UI and FreeRADIUS
 
     def __repr__(self):
