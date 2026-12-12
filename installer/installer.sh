@@ -4969,8 +4969,9 @@ apply_pihole_split_horizon_dns() {
     local q_repo
     q_repo="$(shell_quote "$PI_REPO_DIR")"
 
-    # Keep the v5-era file in the repo for humans; FTL will not use it.
-    pi_sudo "mkdir -p $q_repo/pihole/etc-pihole
+    # Write both the Pi-hole v6 hosts file and the legacy v5 custom.list.
+    pi_sudo "mkdir -p $q_repo/pihole/etc-pihole/hosts
+        printf '%s %s\n' $(shell_quote "${PORTAL_IP}") $(shell_quote "${MAIN_DOMAIN}") > $q_repo/pihole/etc-pihole/hosts/captive-portal.list
         touch $q_repo/pihole/etc-pihole/custom.list
         grep -Fqx $(shell_quote "${PORTAL_IP} ${MAIN_DOMAIN}") $q_repo/pihole/etc-pihole/custom.list 2>/dev/null \
             || echo $(shell_quote "${PORTAL_IP} ${MAIN_DOMAIN}") >> $q_repo/pihole/etc-pihole/custom.list"

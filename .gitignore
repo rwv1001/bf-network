@@ -96,6 +96,7 @@ pihole/etc-pihole/custom.list
 pihole/etc-pihole/dnsmasq.conf
 pihole/etc-pihole/pihole.toml
 watchdog/state.json
+watchdog/watchdog_recipients.json
 scripts/scriptdata/hp5130-policy.json
 scripts/scriptdata/hp5130-current-config.json
 captive-portal/firmware-state/
@@ -107,6 +108,7 @@ kea-compare/
 shared/
 captive-portal/acl-queue/
 pihole/etc-pihole/hosts/custom.list
+pihole/etc-pihole/hosts/captive-portal.list
 .aider*
 
 # Switch configuration dumps

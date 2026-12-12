@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS admins (
     password_reset_expires TIMESTAMP,
     can_manage_firmware BOOLEAN DEFAULT FALSE NOT NULL,
     can_manage_isp_routers BOOLEAN DEFAULT FALSE NOT NULL,
-    can_manage_pihole BOOLEAN DEFAULT FALSE NOT NULL
+    can_manage_pihole BOOLEAN DEFAULT FALSE NOT NULL,
+    receive_watchdog_emails BOOLEAN DEFAULT FALSE NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_admins_username ON admins(username);

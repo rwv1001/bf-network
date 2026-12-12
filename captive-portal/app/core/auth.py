@@ -51,6 +51,7 @@ class AdminUser:
         can_manage_isp_routers=False,
         can_manage_firmware=False,
         can_manage_pihole=False,
+        receive_watchdog_emails=False,
     ):
         self.id = str(admin_id)  # Flask-Login requires string ID
         self.username = username
@@ -62,6 +63,7 @@ class AdminUser:
         self.can_manage_isp_routers = can_manage_isp_routers
         self.can_manage_firmware = can_manage_firmware
         self.can_manage_pihole = can_manage_pihole
+        self.receive_watchdog_emails = receive_watchdog_emails
         self.traffic_viewer_settings = traffic_viewer_settings
         self.mfa_enabled = mfa_enabled
         self.must_change_password = must_change_password
@@ -106,6 +108,7 @@ def make_admin_user(admin: Admin) -> AdminUser:
         getattr(admin, 'can_manage_isp_routers', False),
         getattr(admin, 'can_manage_firmware', False),
         can_manage_pihole=getattr(admin, 'can_manage_pihole', False),
+        receive_watchdog_emails=getattr(admin, 'receive_watchdog_emails', False),
     )
 
 

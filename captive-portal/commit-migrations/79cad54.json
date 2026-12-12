@@ -1,0 +1,30 @@
+{
+  "description": "Add Manage Admins checkbox for receiving watchdog alert emails (requiring at least one recipient) and sync recipients to watchdog",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "migrate-admin-watchdog-emails-up.sh",
+    "down": "migrate-admin-watchdog-emails-down.sh",
+    "verify_up": [
+      {"type": "column", "table": "admins", "column": "receive_watchdog_emails"}
+    ],
+    "verify_down": [
+      {"type": "column_absent", "table": "admins", "column": "receive_watchdog_emails"}
+    ]
+  },
+  "post_update": {
+    "description": "Rebuild the watchdog image so it reads watchdog_recipients.json and restart the web container.",
+    "commands": [
+      "docker compose up -d --build watchdog && docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild the watchdog image and restart the web container after rolling back.",
+    "commands": [
+      "docker compose up -d --build watchdog && docker compose restart web"
+    ]
+  },
+  "notes": "Adds admins.receive_watchdog_emails and enables it for existing admin(s) matching ADMIN_EMAIL (or super admins) so at least one admin receives watchdog messages."
+}

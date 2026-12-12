@@ -102,7 +102,17 @@ def create_app():
             seed_vlan_mappings()
 
         from models import Admin
-        
+        # Idempotently add receive_watchdog_emails on upgrades and ensure at
+        # least one existing admin receives watchdog messages.
+        try:
+            db.session.execute(text(
+                "ALTER TABLE admins ADD COLUMN IF NOT EXISTS "
+                "receive_watchdog_emails BOOLEAN NOT NULL DEFAULT FALSE"
+            ))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning("Could not ensure admins.receive_watchdog_emails column: %s", exc)
 
         if Admin.query.count() == 0:
             username = os.environ.get("PORTAL_ADMIN_USER", "admin")
@@ -119,10 +129,40 @@ def create_app():
                     can_manage_isp_routers=True,
                     can_manage_firmware=True,
                     can_manage_pihole=True,
+                    receive_watchdog_emails=True,
                 )
                 admin.set_password(password)
                 db.session.add(admin)
-                db.session.commit()        
+                db.session.commit()
+        elif Admin.query.filter_by(receive_watchdog_emails=True).count() == 0:
+            default_email = (os.environ.get("ADMIN_EMAIL") or "").strip().lower()
+            candidates = []
+            if default_email:
+                candidates = Admin.query.filter(
+                    db.func.lower(Admin.email) == default_email
+                ).all()
+            if not candidates:
+                candidates = Admin.query.filter(
+                    Admin.can_manage_admins == True,
+                    Admin.email != None,
+                    Admin.email != '',
+                ).order_by(Admin.id.asc()).all()
+            if not candidates:
+                first_admin = Admin.query.order_by(
+                    Admin.can_manage_admins.desc(), Admin.id.asc()
+                ).first()
+                if first_admin:
+                    candidates = [first_admin]
+            for candidate in candidates:
+                candidate.receive_watchdog_emails = True
+            if candidates:
+                db.session.commit()
+
+        try:
+            from blueprints.admin.manage_admins import sync_watchdog_recipients
+            sync_watchdog_recipients()
+        except Exception as exc:
+            logger.warning("Could not sync watchdog recipients on startup: %s", exc)
 
     # ── Context processors ────────────────────────────────────────────────────
     @app.context_processor
@@ -344,7 +384,7 @@ def ensure_legacy_admin(username: str, password: str) -> Admin:
         for perm in (
             'can_manage_users', 'can_manage_vlans', 'can_view_traffic',
             'can_manage_admins', 'can_manage_switch_ports', 'can_manage_isp_routers',
-            'can_manage_firmware', 'can_manage_pihole',
+            'can_manage_firmware', 'can_manage_pihole', 'receive_watchdog_emails',
         ):
             setattr(admin, perm, True)
         db.session.add(admin)

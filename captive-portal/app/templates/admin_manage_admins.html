@@ -225,6 +225,10 @@ function changeEmail(adminId, username, currentEmail) {
                     <input type="checkbox" id="new_can_manage_pihole" name="can_manage_pihole" value="1">
                     <label for="new_can_manage_pihole">Pi-Hole DNS</label>
                 </div>
+                <div class="permission-item">
+                    <input type="checkbox" id="new_receive_watchdog_emails" name="receive_watchdog_emails" value="1">
+                    <label for="new_receive_watchdog_emails">Watchdog Messages</label>
+                </div>
             </div>
         </div>
         
@@ -249,7 +253,8 @@ function changeEmail(adminId, username, currentEmail) {
     • <strong>Manage Admins:</strong> Create/modify/delete admin users (Super Admin access)<br>
     • <strong>Switch Ports:</strong> View and configure switch port roles<br>
     • <strong>ISP Routers:</strong> Add/edit/delete ISP router uplinks and push switch config<br>
-    • <strong>Firmware Updates:</strong> Advance or roll back git commits and restart affected Docker stacks
+    • <strong>Firmware Updates:</strong> Advance or roll back git commits and restart affected Docker stacks<br>
+    • <strong>Watchdog Messages:</strong> Receive system health and outage alert emails from the watchdog (at least one admin must be enabled)
 </p>
 
 <div class="table-responsive">
@@ -267,6 +272,7 @@ function changeEmail(adminId, username, currentEmail) {
                 <th style="text-align: center;">ISP<br>Routers</th>
                 <th style="text-align: center;">Firmware<br>Updates</th>
                 <th style="text-align: center;">Pi-Hole<br>DNS</th>
+                <th style="text-align: center;">Watchdog<br>Messages</th>
                 <th>Created</th>
                 <th>Last Login</th>
                 <th>Actions</th>
@@ -339,6 +345,16 @@ function changeEmail(adminId, username, currentEmail) {
                         <input type="checkbox" name="can_manage_pihole" value="1" 
                                {% if admin.can_manage_pihole %}checked{% endif %}
                                onchange="updatePermissions({{ admin.id }})">
+                    </td>
+                    <td style="text-align: center;">
+                        <input type="checkbox" name="receive_watchdog_emails" value="1"
+                               {% if admin.receive_watchdog_emails %}checked{% endif %}
+                               {% if admin.is_only_watchdog %}disabled title="At least one admin must receive watchdog messages"{% endif %}
+                               onchange="updatePermissions({{ admin.id }})">
+                        {% if admin.is_only_watchdog %}
+                        <input type="hidden" name="receive_watchdog_emails" value="1">
+                        <br><span class="warning-text">Last watchdog recipient</span>
+                        {% endif %}
                     </td>
                 </form>
                 <td>{{ admin.created_at.strftime('%Y-%m-%d %H:%M') if admin.created_at else 'N/A' }}</td>

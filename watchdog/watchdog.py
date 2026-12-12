@@ -155,6 +155,9 @@ def load_config() -> dict:
         # Path to the JSON file written by the portal when the RPS checkbox is toggled.
         # Takes precedence over WATCHDOG_SWITCH_RPS_HOSTS when the file exists.
         'switch_rps_file':       _cfg(env, 'WATCHDOG_SWITCH_RPS_FILE', '/data/switch_rps.json'),
+        # Path to the JSON file written by Manage Admins listing watchdog email recipients.
+        # Falls back to ADMIN_EMAIL when missing or empty.
+        'recipients_file':       _cfg(env, 'WATCHDOG_RECIPIENTS_FILE', '/data/watchdog_recipients.json'),
     }
     return cfg
 
@@ -222,11 +225,48 @@ def _get_graph_token(cfg: dict) -> str | None:
         return None
 
 
+def _resolve_recipients(cfg: dict) -> list:
+    """Return deduplicated list of watchdog alert email addresses.
+
+    Reads the portal-managed recipients JSON file when present and non-empty;
+    otherwise falls back to cfg['admin_email'].
+    """
+    recipients = []
+    seen = set()
+    rec_file = cfg.get('recipients_file', '')
+    if rec_file:
+        try:
+            with open(rec_file, 'r', encoding='utf-8') as fh:
+                data = json.load(fh)
+            raw_list = data.get('emails', []) if isinstance(data, dict) else data
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    addr = str(item or '').strip()
+                    if addr and addr.lower() not in seen:
+                        seen.add(addr.lower())
+                        recipients.append(addr)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            log.warning('Failed to read watchdog recipients file %s: %s', rec_file, exc)
+
+    if not recipients:
+        fallback = (cfg.get('admin_email') or '').strip()
+        if fallback:
+            for part in fallback.split(','):
+                addr = part.strip()
+                if addr and addr.lower() not in seen:
+                    seen.add(addr.lower())
+                    recipients.append(addr)
+
+    return recipients
+
+
 def send_email(cfg: dict, subject: str, html_body: str) -> bool:
     from_email = cfg['graph_from_email']
-    to_email = cfg['admin_email']
-    if not from_email or not to_email:
-        log.warning('Email not configured (GRAPH_FROM_EMAIL or ADMIN_EMAIL missing)')
+    recipients = _resolve_recipients(cfg)
+    if not from_email or not recipients:
+        log.warning('Email not configured (GRAPH_FROM_EMAIL or watchdog recipients missing)')
         return False
 
     token = _get_graph_token(cfg)
@@ -237,7 +277,7 @@ def send_email(cfg: dict, subject: str, html_body: str) -> bool:
         'message': {
             'subject': subject,
             'body': {'contentType': 'HTML', 'content': html_body},
-            'toRecipients': [{'emailAddress': {'address': to_email}}],
+            'toRecipients': [{'emailAddress': {'address': addr}} for addr in recipients],
         },
         'saveToSentItems': 'true',
     }
@@ -251,7 +291,7 @@ def send_email(cfg: dict, subject: str, html_body: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             if resp.status == 202:
-                log.info('Email sent: %s → %s', subject, to_email)
+                log.info('Email sent: %s → %s', subject, ', '.join(recipients))
                 return True
             log.error('Graph sendMail returned %s', resp.status)
             return False

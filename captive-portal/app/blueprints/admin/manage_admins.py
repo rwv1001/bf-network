@@ -20,6 +20,7 @@ Routes:
   POST     /admin/manage-admins/<id>/reset-mfa
 """
 
+import json
 import logging
 import os
 import secrets
@@ -39,6 +40,40 @@ from security import limiter
 logger = logging.getLogger(__name__)
 
 manage_admins_bp = Blueprint('manage_admins', __name__)
+
+_WATCHDOG_RECIPIENTS_FILE = '/watchdog-data/watchdog_recipients.json'
+
+
+def sync_watchdog_recipients(file_path: str = None) -> list:
+    """Write the deduplicated list of watchdog alert recipient emails for the watchdog container."""
+    target = file_path or os.getenv('WATCHDOG_RECIPIENTS_FILE', _WATCHDOG_RECIPIENTS_FILE)
+    admins = Admin.query.filter(
+        Admin.receive_watchdog_emails == True,
+        Admin.email != None,
+        Admin.email != '',
+    ).order_by(Admin.id.asc()).all()
+
+    seen = set()
+    emails = []
+    for admin in admins:
+        addr = (admin.email or '').strip()
+        if addr and addr.lower() not in seen:
+            seen.add(addr.lower())
+            emails.append(addr)
+
+    try:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = target + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({'emails': emails}, fh, indent=2)
+            fh.write('\n')
+        os.replace(tmp, target)
+    except Exception as exc:
+        logger.warning("Failed to write watchdog recipients file %s: %s", target, exc)
+
+    return emails
 
 # ---------------------------------------------------------------------------
 # Login / logout
@@ -440,10 +475,13 @@ def no_permissions():
 def manage_admins():
     all_admins = Admin.query.order_by(Admin.username.asc()).all()
     super_admin_count = sum(1 for a in all_admins if a.is_super_admin)
+    watchdog_admin_count = sum(1 for a in all_admins if getattr(a, 'receive_watchdog_emails', False))
     admin_list = []
     for admin in all_admins:
-        is_current    = (str(admin.id) == current_user.id)
-        is_only_super = is_current and admin.is_super_admin and super_admin_count == 1
+        is_current       = (str(admin.id) == current_user.id)
+        is_only_super    = is_current and admin.is_super_admin and super_admin_count == 1
+        receive_watchdog = bool(getattr(admin, 'receive_watchdog_emails', False))
+        is_only_watchdog = receive_watchdog and watchdog_admin_count == 1
         admin_list.append({
             'id':                    admin.id,
             'username':              admin.username,
@@ -456,10 +494,12 @@ def manage_admins():
             'can_manage_isp_routers':  getattr(admin, 'can_manage_isp_routers', False),
             'can_manage_firmware':     getattr(admin, 'can_manage_firmware', False),
             'can_manage_pihole':       getattr(admin, 'can_manage_pihole', False),
+            'receive_watchdog_emails': receive_watchdog,
             'created_at':            admin.created_at,
             'last_login':            admin.last_login,
             'is_current':            is_current,
             'is_only_super':         is_only_super,
+            'is_only_watchdog':      is_only_watchdog,
             'mfa_enabled':           admin.mfa_enabled,
         })
     return render_template('admin_manage_admins.html', admins=admin_list)
@@ -484,6 +524,7 @@ def create_admin():
     can_manage_isp_routers  = bool(request.form.get('can_manage_isp_routers'))
     can_manage_firmware     = bool(request.form.get('can_manage_firmware'))
     can_manage_pihole       = bool(request.form.get('can_manage_pihole'))
+    receive_watchdog_emails = bool(request.form.get('receive_watchdog_emails'))
     must_change_password    = bool(request.form.get('must_change_password'))
 
     if not username or not password:
@@ -506,12 +547,19 @@ def create_admin():
     admin.can_manage_isp_routers  = can_manage_isp_routers
     admin.can_manage_firmware     = can_manage_firmware
     admin.can_manage_pihole       = can_manage_pihole
+    admin.receive_watchdog_emails = receive_watchdog_emails
     admin.must_change_password    = must_change_password
     admin.created_by = int(current_user.id)
     db.session.add(admin)
     db.session.commit()
+    sync_watchdog_recipients()
     logger.info("Admin '%s' created by %s", username, current_user.username)
     flash(f'Admin "{username}" created successfully.', 'success')
+    if receive_watchdog_emails and not admin.email:
+        flash(
+            f'Note: "{username}" has no email address set yet — set one so watchdog messages can be delivered.',
+            'warning',
+        )
     return redirect(url_for('admin.manage_admins.manage_admins'))
 
 
@@ -525,6 +573,7 @@ def create_admin():
 def update_admin_permissions(admin_id):
     admin = Admin.query.get_or_404(admin_id)
     can_manage_admins = bool(request.form.get('can_manage_admins'))
+    receive_watchdog_emails = bool(request.form.get('receive_watchdog_emails'))
 
     if admin.can_manage_admins and not can_manage_admins:
         super_admin_count = Admin.query.filter_by(can_manage_admins=True).count()
@@ -532,6 +581,16 @@ def update_admin_permissions(admin_id):
             flash(
                 'Cannot remove the last super admin. '
                 'There must always be at least one super admin.',
+                'error',
+            )
+            return redirect(url_for('admin.manage_admins.manage_admins'))
+
+    if getattr(admin, 'receive_watchdog_emails', False) and not receive_watchdog_emails:
+        watchdog_count = Admin.query.filter_by(receive_watchdog_emails=True).count()
+        if watchdog_count <= 1:
+            flash(
+                'Cannot disable watchdog messages for the last recipient. '
+                'At least one admin must receive watchdog messages.',
                 'error',
             )
             return redirect(url_for('admin.manage_admins.manage_admins'))
@@ -544,9 +603,16 @@ def update_admin_permissions(admin_id):
     admin.can_manage_isp_routers  = bool(request.form.get('can_manage_isp_routers'))
     admin.can_manage_firmware     = bool(request.form.get('can_manage_firmware'))
     admin.can_manage_pihole       = bool(request.form.get('can_manage_pihole'))
+    admin.receive_watchdog_emails = receive_watchdog_emails
     db.session.commit()
+    sync_watchdog_recipients()
     logger.info("Admin '%s' permissions updated by %s", admin.username, current_user.username)
     flash(f'Permissions updated for "{admin.username}".', 'success')
+    if receive_watchdog_emails and not admin.email:
+        flash(
+            f'Note: "{admin.username}" has no email address set yet — set one so watchdog messages can be delivered.',
+            'warning',
+        )
     return redirect(url_for('admin.manage_admins.manage_admins'))
 
 
@@ -571,9 +637,19 @@ def delete_admin(admin_id):
                 'error',
             )
             return redirect(url_for('admin.manage_admins.manage_admins'))
+    if getattr(admin, 'receive_watchdog_emails', False):
+        watchdog_count = Admin.query.filter_by(receive_watchdog_emails=True).count()
+        if watchdog_count <= 1:
+            flash(
+                'Cannot delete the last admin receiving watchdog messages. '
+                'Enable watchdog messages for another admin first.',
+                'error',
+            )
+            return redirect(url_for('admin.manage_admins.manage_admins'))
     username = admin.username
     db.session.delete(admin)
     db.session.commit()
+    sync_watchdog_recipients()
     logger.info("Admin '%s' deleted by %s", username, current_user.username)
     flash(f'Admin "{username}" deleted successfully.', 'success')
     return redirect(url_for('admin.manage_admins.manage_admins'))
@@ -616,10 +692,17 @@ def update_admin_email(admin_id):
     new_email = request.form.get('email', '').strip().lower()
     admin.email = new_email if new_email else None
     db.session.commit()
+    emails = sync_watchdog_recipients()
     logger.info(
         "Email updated for admin '%s' by %s", admin.username, current_user.username
     )
     flash(f'Email updated for "{admin.username}".', 'success')
+    if getattr(admin, 'receive_watchdog_emails', False) and not admin.email and not emails:
+        flash(
+            'Warning: no watchdog recipient currently has an email address set; '
+            'watchdog will fall back to ADMIN_EMAIL until one is configured.',
+            'warning',
+        )
     return redirect(url_for('admin.manage_admins.manage_admins'))
 
 
