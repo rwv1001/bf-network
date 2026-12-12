@@ -963,31 +963,79 @@ def refresh_pi_trunk_vlans() -> None:
 
 
 
-def refresh_ap_poe() -> None:
-    """Re-push every AP-role port so PoE enable/disable matches SWITCH_POE in .env.
+def refresh_ap_poe(force: bool = False) -> dict:
+    """Re-push AP-role ports whose generated config differs from the last applied fingerprint.
 
-    Called on web container startup. Changing SWITCH_POE and restarting the
-    web container is then sufficient to enable or disable PoE on all AP ports.
+    Called on web container startup (force=False). Hashing the generated
+    _build_port_config() commands per port automatically detects changes to
+    SWITCH_POE, VLAN lists, port roles/descriptions, or code while skipping
+    all unchanged ports on ordinary restarts.
     """
+    import hashlib
+    import json as _json
+    from models import Setting
+
     ap_roles = ('ap', 'cheapap', 'migration_ap')
     rows = db.session.execute(
         text("""
             SELECT switch_host, port_name, port_role, port_description
             FROM switch_ports
             WHERE port_role = ANY(:roles)
+            ORDER BY switch_host, port_name
         """),
         {'roles': list(ap_roles)},
     ).fetchall()
+
+    stored_fps = {}
+    try:
+        raw = Setting.get_value('ap_poe_fingerprints', '{}')
+        if raw:
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                stored_fps = parsed
+    except Exception:
+        stored_fps = {}
+
+    summary = {'pushed': 0, 'skipped': 0, 'failed': 0}
+    dirty = False
+
     for host, port_name, role, desc in rows:
+        key = f"{host}|{port_name}"
         try:
             cmds = _build_port_config(port_name, role, desc or '', switch_host=host)
+            fp = hashlib.sha256(cmds.encode('utf-8')).hexdigest()
+            if not force and stored_fps.get(key) == fp:
+                summary['skipped'] += 1
+                continue
             result = run_switch_command(host, cmds)
             if result is None:
+                summary['failed'] += 1
                 logger.warning("Failed to refresh PoE on %s %s (%s)", host, port_name, role)
             else:
+                summary['pushed'] += 1
+                stored_fps[key] = fp
+                dirty = True
                 logger.info("Refreshed PoE on %s %s (%s)", host, port_name, role)
         except Exception as exc:
+            summary['failed'] += 1
             logger.warning("Error refreshing PoE on %s %s: %s", host, port_name, exc)
+
+    if dirty:
+        try:
+            Setting.set_value('ap_poe_fingerprints', _json.dumps(stored_fps))
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            logger.warning("Failed to persist ap_poe_fingerprints: %s", exc)
+
+    if summary['pushed'] == 0 and summary['failed'] == 0 and summary['skipped'] > 0:
+        logger.info(
+            "Startup AP PoE unchanged for all %d AP port(s) — skipping push",
+            summary['skipped'],
+        )
+    else:
+        logger.info("AP PoE refresh summary: %s", summary)
+    return summary
     
 
 

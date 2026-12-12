@@ -212,6 +212,7 @@
 
 <script>
 const SWITCH_HOSTS = {{ switch_hosts | tojson }};
+const INITIAL_CACHED_HEALTH = {{ cached_health | tojson }};
 let _healthCache  = null;
 let _rpsSettings  = {};   // { host: bool } — loaded from server
 
@@ -455,40 +456,92 @@ function showPanel(switchIdx, sectionKey) {
 function setLoading(on) {
     var btn = document.getElementById('refreshBtn');
     btn.disabled = on;
-    btn.textContent = on ? '\u23f3 Loading\u2026' : '\u21ba Refresh';
+    btn.textContent = on ? '\u23f3 Refreshing\u2026' : '\u21ba Refresh';
+}
+
+function renderAllSwitches(data, isCached) {
+    SWITCH_HOSTS.forEach((host, i) => {
+        var idx = i + 1;
+        var swData = (data && data.switches) ? data.switches[host] : null;
+        renderSwitch(idx, host, swData || null);
+        var hostErr = data && data.errors && data.errors[host];
+        if (hostErr) {
+            var b = document.getElementById('badge-' + idx);
+            if (b) {
+                b.className = 'health-badge error';
+                b.textContent = swData ? '\u26a0 Cached (live failed)' : 'Error';
+                b.title = hostErr;
+            }
+        }
+    });
 }
 
 function loadHealth() {
     setLoading(true);
-    document.getElementById('refresh-ts').textContent = '';
-    SWITCH_HOSTS.forEach(function(host, i) {
-        var idx = i + 1;
-        var b = document.getElementById('badge-' + idx);
-        var s = document.getElementById('sections-' + idx);
-        if (b) { b.className = 'health-badge loading'; b.textContent = 'Loading\u2026'; }
-        if (s) s.innerHTML = '<div class="loading-spinner"><div class="spinner-icon"></div>'
-            + '<span>Connecting\u2026 (may take up to 30s)</span></div>';
-    });
-    fetch('{{ url_for("admin.switch_health.switch_health_data") }}')
-        .then(r => r.json())
+    var tsEl = document.getElementById('refresh-ts');
+    var hasCached = !!(_healthCache && _healthCache.switches && Object.keys(_healthCache.switches).length);
+
+    if (hasCached) {
+        var cachedTs = _healthCache.fetched_at_display || _healthCache.timestamp || '';
+        tsEl.textContent = (cachedTs ? 'Showing cached data (' + cachedTs + ') — ' : '') + 'refreshing live\u2026';
+    } else {
+        tsEl.textContent = 'Querying switches\u2026';
+        SWITCH_HOSTS.forEach(function(host, i) {
+            var idx = i + 1;
+            var b = document.getElementById('badge-' + idx);
+            var s = document.getElementById('sections-' + idx);
+            if (b) { b.className = 'health-badge loading'; b.textContent = 'Loading\u2026'; }
+            if (s) s.innerHTML = '<div class="loading-spinner"><div class="spinner-icon"></div>'
+                + '<span>Connecting\u2026 (may take up to 30s)</span></div>';
+        });
+    }
+
+    fetch('{{ url_for("admin.switch_health.switch_health_data") }}', {
+        headers: { 'Accept': 'application/json' },
+    })
+        .then(async r => {
+            var contentType = (r.headers.get('content-type') || '').toLowerCase();
+            if (!contentType.includes('application/json')) {
+                if (r.redirected && r.url && r.url.includes('/login')) {
+                    throw new Error('Session expired — please reload and log in again.');
+                }
+                throw new Error('HTTP ' + r.status + ' ' + (r.statusText || 'non-JSON response'));
+            }
+            var data = await r.json();
+            if (!r.ok || data.error) {
+                throw new Error(data.error || ('HTTP ' + r.status));
+            }
+            return data;
+        })
         .then(data => {
-            if (data.error) throw new Error('Server error: ' + data.error);
             _healthCache = data;
-            SWITCH_HOSTS.forEach((host, i) => renderSwitch(i + 1, host, data.switches[host] || null));
-            document.getElementById('refresh-ts').textContent = 'Last updated: ' + data.timestamp;
+            renderAllSwitches(data, false);
+            var ts = data.fetched_at_display || data.timestamp || '';
+            var errCount = data.errors ? Object.keys(data.errors).length : 0;
+            tsEl.textContent = 'Last updated: ' + ts + (errCount ? ' (' + errCount + ' switch refresh error(s))' : '');
         })
         .catch(err => {
-            SWITCH_HOSTS.forEach((host, i) => {
-                var b = document.getElementById('badge-' + (i+1));
-                var s = document.getElementById('sections-' + (i+1));
-                if (b) { b.className = 'health-badge error'; b.textContent = 'Error'; }
-                if (s) s.innerHTML = '<div class="unavailable">Failed to load: ' + err + '</div>';
-            });
+            if (hasCached) {
+                var cachedTs = _healthCache.fetched_at_display || _healthCache.timestamp || '';
+                tsEl.textContent = 'Live refresh failed (' + err.message + ') — showing cached data from ' + cachedTs;
+            } else {
+                tsEl.textContent = 'Failed to load: ' + err.message;
+                SWITCH_HOSTS.forEach((host, i) => {
+                    var b = document.getElementById('badge-' + (i+1));
+                    var s = document.getElementById('sections-' + (i+1));
+                    if (b) { b.className = 'health-badge error'; b.textContent = 'Error'; }
+                    if (s) s.innerHTML = '<div class="unavailable">Failed to load: ' + escapeHtml(String(err.message || err)) + '</div>';
+                });
+            }
         })
         .finally(() => setLoading(false));
 }
 
 document.addEventListener('DOMContentLoaded', function() {
+    if (INITIAL_CACHED_HEALTH && INITIAL_CACHED_HEALTH.switches && Object.keys(INITIAL_CACHED_HEALTH.switches).length) {
+        _healthCache = INITIAL_CACHED_HEALTH;
+        renderAllSwitches(INITIAL_CACHED_HEALTH, true);
+    }
     initRpsCheckboxes();
     loadHealth();
 });

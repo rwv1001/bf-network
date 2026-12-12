@@ -351,21 +351,45 @@ def start_switch_link_status_sweeper(app) -> None:
 
 
 def startup_refresh_ap_poe(app) -> None:
-    """On web container start, re-push all AP ports so PoE matches SWITCH_POE.
+    """On web container start, re-push AP ports only when their PoE/port config changed.
 
-    This lets an operator change SWITCH_POE in .env and restart the web
-    container to enable or disable PoE on every AP uplink without manually
-    re-applying port roles.
+    Uses a DB advisory lock so only one Gunicorn worker runs the check, and
+    per-port command fingerprints so ordinary restarts do not SSH to switches.
     """
     def _run():
         time.sleep(15 + (os.getpid() % 4))  # after discovery
+        lock_acquired = False
         try:
             with app.app_context():
+                from extensions import db
+                from sqlalchemy import text
+                try:
+                    lock_acquired = db.session.execute(
+                        text("SELECT pg_try_advisory_lock(99004)")
+                    ).scalar()
+                finally:
+                    db.session.remove()
+            if not lock_acquired:
+                logger.info("Startup AP PoE lock held by another worker, skipping")
+                return
+
+            with app.app_context():
                 from blueprints.admin.switch_ports import refresh_ap_poe
-                logger.info("Startup: refreshing PoE on AP ports to match SWITCH_POE")
-                refresh_ap_poe()
+                logger.info("Startup: checking AP PoE fingerprints against SWITCH_POE")
+                refresh_ap_poe(force=False)
         except Exception as exc:
             logger.warning("Startup AP PoE refresh failed: %s", exc)
+        finally:
+            if lock_acquired:
+                try:
+                    with app.app_context():
+                        from extensions import db
+                        from sqlalchemy import text
+                        db.session.execute(text("SELECT pg_advisory_unlock(99004)"))
+                        db.session.commit()
+                        db.session.remove()
+                except Exception:
+                    pass
 
     threading.Thread(target=_run, daemon=True).start()
 

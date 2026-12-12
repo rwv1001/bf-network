@@ -1,0 +1,24 @@
+{
+  "description": "Use one fast SSH session per switch on Switch Health (power/fan/environment + device/cpu/memory/version summary instead of slow diagnostic-information) with persistent DB cache, display real HTTP errors, and fingerprint startup AP PoE refreshes so unchanged restarts skip switch SSH",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": null,
+    "down": null
+  },
+  "post_update": {
+    "description": "Restart the web container so the updated Switch Health backend/template and AP PoE startup fingerprinting take effect.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Restart the web container after rolling back.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "notes": "No new environment variables or database schema changes. Cached switch health snapshots and AP PoE fingerprints are stored in the existing settings table. The first web restart records initial AP PoE fingerprints; subsequent restarts with unchanged SWITCH_POE skip all AP port SSH pushes."
+}

@@ -187,5 +187,75 @@ acl advanced 3951
                         sys.modules[m] = mod
 
 
+SWITCH_PORTS_PY = ROOT / 'captive-portal/app/blueprints/admin/switch_ports.py'
+
+
+class ApPoeFingerprintTests(TestCase):
+    def test_refresh_ap_poe_skips_unchanged_and_pushes_on_change(self):
+        store = {}
+        pushed = []
+        poe_state = {'enabled': True}
+
+        class FakeSetting:
+            @staticmethod
+            def get_value(k, default=None):
+                return store.get(k, default)
+            @staticmethod
+            def set_value(k, v):
+                store[k] = v
+
+        rows = [
+            ('10.7.99.31', 'GE1/0/3', 'ap', 'AP-1'),
+            ('10.7.99.32', 'GE1/0/7', 'ap', 'AP-2'),
+        ]
+
+        class FakeSession:
+            def execute(self, stmt, params=None):
+                return SimpleNamespace(fetchall=lambda: list(rows))
+            def commit(self):
+                pass
+            def rollback(self):
+                pass
+
+        saved_models = sys.modules.get('models')
+        sys.modules['models'] = SimpleNamespace(Setting=FakeSetting)
+        try:
+            refresh_fn = extract_function(
+                SWITCH_PORTS_PY,
+                'refresh_ap_poe',
+                {
+                    'db': SimpleNamespace(session=FakeSession()),
+                    'text': lambda s: s,
+                    'logger': logging.getLogger('test_ap_poe'),
+                    '_build_port_config': lambda port, role, desc, switch_host=None: (
+                        f"interface {port}\n{'poe enable' if poe_state['enabled'] else 'undo poe enable'}\n"
+                    ),
+                    'run_switch_command': lambda host, cmds: pushed.append((host, cmds)) or 'ok',
+                },
+            )
+
+            # First run: no fingerprints -> pushes both AP ports
+            s1 = refresh_fn(force=False)
+            self.assertEqual(s1, {'pushed': 2, 'skipped': 0, 'failed': 0})
+            self.assertEqual(len(pushed), 2)
+
+            # Second run with unchanged config -> skips both
+            pushed.clear()
+            s2 = refresh_fn(force=False)
+            self.assertEqual(s2, {'pushed': 0, 'skipped': 2, 'failed': 0})
+            self.assertEqual(pushed, [])
+
+            # Change SWITCH_POE -> pushes both again
+            poe_state['enabled'] = False
+            s3 = refresh_fn(force=False)
+            self.assertEqual(s3, {'pushed': 2, 'skipped': 0, 'failed': 0})
+            self.assertEqual(len(pushed), 2)
+        finally:
+            if saved_models is None:
+                sys.modules.pop('models', None)
+            else:
+                sys.modules['models'] = saved_models
+
+
 if __name__ == '__main__':
     main()
