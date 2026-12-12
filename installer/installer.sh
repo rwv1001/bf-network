@@ -3375,9 +3375,9 @@ write_pi_env_file() {
         write_env_line DOMAIN_AUTH_PROVIDERS "${DOMAIN_AUTH_PROVIDERS:-}"
         # Pre-auth Microsoft sign-in relay (TLS SNI walled garden). 'auto'
         # enables it only when DOMAIN_AUTH_PROVIDERS is set; 1/0 force on/off.
-        write_env_line PREAUTH_HTTPS_RELAY_ENABLED "${PREAUTH_HTTPS_RELAY_ENABLED:-auto}"
-        write_env_line PREAUTH_PROXY_PORT "${PREAUTH_PROXY_PORT:-8443}"
-        write_env_line PREAUTH_ALLOWED_SNI "${PREAUTH_ALLOWED_SNI:-}"
+        write_env_line PREAUTH_HTTPS_RELAY_ENABLED "${SAVED_ANSWERS[PREAUTH_HTTPS_RELAY_ENABLED]:-${PREAUTH_HTTPS_RELAY_ENABLED:-auto}}"
+        write_env_line PREAUTH_PROXY_PORT "${SAVED_ANSWERS[PREAUTH_PROXY_PORT]:-${PREAUTH_PROXY_PORT:-8443}}"
+        write_env_line PREAUTH_ALLOWED_SNI "${SAVED_ANSWERS[PREAUTH_ALLOWED_SNI]:-${PREAUTH_ALLOWED_SNI:-}}"
 
         write_env_line RADIUS_SECRET "$RADIUS_SECRET"
         write_env_line RADIUS_SERVER "$RADIUS_SERVER"
@@ -3466,10 +3466,18 @@ write_pi_env_file() {
         write_env_line KEA_REBIND_TIMER "$KEA_REBIND_TIMER"
 
         write_env_line EMAIL_VERIFICATION_REQUIRED "$EMAIL_VERIFICATION_REQUIRED"
+        write_env_line EMAIL_ASYNC "${SAVED_ANSWERS[EMAIL_ASYNC]:-${EMAIL_ASYNC:-1}}"
+        write_env_line EMAIL_MAX_RETRIES "${SAVED_ANSWERS[EMAIL_MAX_RETRIES]:-${EMAIL_MAX_RETRIES:-3}}"
         write_env_line VERIFICATION_TIMEOUT_MINUTES "$VERIFICATION_TIMEOUT_MINUTES"
         write_env_line WIFI_CONFIRM_TIMEOUT_SEC "$WIFI_CONFIRM_TIMEOUT_SEC"
         write_env_line WIFI_CONFIRM_SWEEP_ENABLED "true"
         write_env_line WIFI_CONFIRM_SWEEP_INTERVAL_SEC "30"
+        write_env_line VLAN_CAPACITY_SWEEP_ENABLED "${SAVED_ANSWERS[VLAN_CAPACITY_SWEEP_ENABLED]:-${VLAN_CAPACITY_SWEEP_ENABLED:-true}}"
+        write_env_line VLAN_CAPACITY_SWEEP_INTERVAL "${SAVED_ANSWERS[VLAN_CAPACITY_SWEEP_INTERVAL]:-${VLAN_CAPACITY_SWEEP_INTERVAL:-300}}"
+        write_env_line VLAN_CAPACITY_HIGH_PCT "${SAVED_ANSWERS[VLAN_CAPACITY_HIGH_PCT]:-${VLAN_CAPACITY_HIGH_PCT:-90}}"
+        write_env_line VLAN_CAPACITY_LOW_PCT "${SAVED_ANSWERS[VLAN_CAPACITY_LOW_PCT]:-${VLAN_CAPACITY_LOW_PCT:-80}}"
+        write_env_line VLAN_CAPACITY_HIGH_COOLDOWN_HOURS "${SAVED_ANSWERS[VLAN_CAPACITY_HIGH_COOLDOWN_HOURS]:-${VLAN_CAPACITY_HIGH_COOLDOWN_HOURS:-24}}"
+        write_env_line VLAN_CAPACITY_LOW_WINDOW_DAYS "${SAVED_ANSWERS[VLAN_CAPACITY_LOW_WINDOW_DAYS]:-${VLAN_CAPACITY_LOW_WINDOW_DAYS:-30}}"
 
         write_env_line HP5130_POLICY_PATH "/scripts/scriptdata/hp5130-policy.json"
         write_env_line HP5130_CURRENT_CONFIG_PATH "/scripts/scriptdata/hp5130-current-config.json"
@@ -3479,6 +3487,8 @@ write_pi_env_file() {
         write_env_line NAT_RETENTION_DAYS "$NAT_RETENTION_DAYS"
         write_env_line DNS_DEDUP_THRESHOLD_HOURS "12"
         write_env_line DNS_RETENTION_DAYS "$DNS_RETENTION_DAYS"
+        write_env_line PIHOLE_POLL_INTERVAL_SECONDS "${SAVED_ANSWERS[PIHOLE_POLL_INTERVAL_SECONDS]:-${PIHOLE_POLL_INTERVAL_SECONDS:-30}}"
+        write_env_line DISCOVERY_BCAST_PORTS "${SAVED_ANSWERS[DISCOVERY_BCAST_PORTS]:-${DISCOVERY_BCAST_PORTS:-161,427,3289,10004,22222}}"
         write_env_line DOCKER_LOG_MAX_SIZE "${DOCKER_LOG_MAX_SIZE:-10m}"
         write_env_line DOCKER_LOG_MAX_FILE "${DOCKER_LOG_MAX_FILE:-3}"
 
@@ -3511,16 +3521,16 @@ write_pi_env_file() {
         # denies unregistered/blocked client IPs at the physical port so they
         # cannot reach other hosts on the same VLAN. Off by default; enable
         # with DRY_RUN=1 first and read `docker compose logs web | grep "AP ingress"`.
-        write_env_line AP_INGRESS_ACL_ENABLED "${AP_INGRESS_ACL_ENABLED:-0}"
-        write_env_line AP_INGRESS_ACL_DRY_RUN "${AP_INGRESS_ACL_DRY_RUN:-1}"
-        write_env_line AP_INGRESS_ACL_NUMBER "${AP_INGRESS_ACL_NUMBER:-3988}"
-        write_env_line AP_INGRESS_ACL_INTERVAL "${AP_INGRESS_ACL_INTERVAL:-15}"
-        write_env_line AP_INGRESS_ACL_MAX_IPS "${AP_INGRESS_ACL_MAX_IPS:-250}"
+        write_env_line AP_INGRESS_ACL_ENABLED "${SAVED_ANSWERS[AP_INGRESS_ACL_ENABLED]:-${AP_INGRESS_ACL_ENABLED:-0}}"
+        write_env_line AP_INGRESS_ACL_DRY_RUN "${SAVED_ANSWERS[AP_INGRESS_ACL_DRY_RUN]:-${AP_INGRESS_ACL_DRY_RUN:-1}}"
+        write_env_line AP_INGRESS_ACL_NUMBER "${SAVED_ANSWERS[AP_INGRESS_ACL_NUMBER]:-${AP_INGRESS_ACL_NUMBER:-3988}}"
+        write_env_line AP_INGRESS_ACL_INTERVAL "${SAVED_ANSWERS[AP_INGRESS_ACL_INTERVAL]:-${AP_INGRESS_ACL_INTERVAL:-15}}"
+        write_env_line AP_INGRESS_ACL_MAX_IPS "${SAVED_ANSWERS[AP_INGRESS_ACL_MAX_IPS]:-${AP_INGRESS_ACL_MAX_IPS:-250}}"
         write_env_line AP_INGRESS_ACL_KEA_CSV "/kea/leases/kea-leases4.csv"
         # Pi host firewall (scripts/pi-host-firewall.sh). Admin SSH to the Pi
         # is expected via the management VLAN, Wi-Fi/ISP LAN or the VPS tunnel.
-        write_env_line PI_FW_ENABLED "${PI_FW_ENABLED:-true}"
-        write_env_line PI_FW_ALLOW_SSH_FROM_USER_VLANS "${PI_FW_ALLOW_SSH_FROM_USER_VLANS:-0}"
+        write_env_line PI_FW_ENABLED "${SAVED_ANSWERS[PI_FW_ENABLED]:-${PI_FW_ENABLED:-true}}"
+        write_env_line PI_FW_ALLOW_SSH_FROM_USER_VLANS "${SAVED_ANSWERS[PI_FW_ALLOW_SSH_FROM_USER_VLANS]:-${PI_FW_ALLOW_SSH_FROM_USER_VLANS:-0}}"
         write_env_line PI_FW_EXTRA_TCP_PORTS ""
         write_env_line PI_FW_EXTRA_UDP_PORTS ""
         write_env_line SWITCH_PORT_LOOKUP_ENABLED "1"
@@ -3557,11 +3567,11 @@ write_pi_env_file() {
         write_env_line BACKUP_RETENTION_DAYS "$BACKUP_RETENTION_DAYS"
         # Encrypted disaster-recovery bundles (backup container, docs/RECOVERY.md)
         write_env_line BACKUP_PUBLIC_KEY "${BACKUP_PUBLIC_KEY:-}"
-        write_env_line BACKUP_ENABLED "${BACKUP_ENABLED:-1}"
-        write_env_line BACKUP_TIME "${BACKUP_TIME:-02:40}"
-        write_env_line BACKUP_KEEP_LOCAL "${BACKUP_KEEP_LOCAL:-14}"
-        write_env_line BACKUP_KEEP_PEER "${BACKUP_KEEP_PEER:-2}"
-        write_env_line BACKUP_REPLICATE "${BACKUP_REPLICATE:-1}"
+        write_env_line BACKUP_ENABLED "${SAVED_ANSWERS[BACKUP_ENABLED]:-${BACKUP_ENABLED:-1}}"
+        write_env_line BACKUP_TIME "${SAVED_ANSWERS[BACKUP_TIME]:-${BACKUP_TIME:-02:40}}"
+        write_env_line BACKUP_KEEP_LOCAL "${SAVED_ANSWERS[BACKUP_KEEP_LOCAL]:-${BACKUP_KEEP_LOCAL:-14}}"
+        write_env_line BACKUP_KEEP_PEER "${SAVED_ANSWERS[BACKUP_KEEP_PEER]:-${BACKUP_KEEP_PEER:-2}}"
+        write_env_line BACKUP_REPLICATE "${SAVED_ANSWERS[BACKUP_REPLICATE]:-${BACKUP_REPLICATE:-1}}"
         write_env_line PORTAL_ADMIN_USER "$PORTAL_ADMIN_USER"
         write_env_line PORTAL_ADMIN_PASSWORD "$PORTAL_ADMIN_PASSWORD"
         

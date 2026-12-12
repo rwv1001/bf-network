@@ -1,0 +1,67 @@
+{
+  "description": "Add periodic VLAN DHCP lease capacity monitoring and email alerts for VLAN admins",
+  "env": {
+    "add": [
+      {
+        "key": "VLAN_CAPACITY_SWEEP_ENABLED",
+        "description": "Enable periodic monitoring of per-VLAN DHCP lease utilization (true/false)",
+        "default": "true",
+        "required": false,
+        "sensitive": false
+      },
+      {
+        "key": "VLAN_CAPACITY_SWEEP_INTERVAL",
+        "description": "Seconds between VLAN DHCP lease capacity checks",
+        "default": "300",
+        "required": false,
+        "sensitive": false
+      },
+      {
+        "key": "VLAN_CAPACITY_HIGH_PCT",
+        "description": "Email VLAN admins to increase subnet size when active leases exceed this percentage of available pool capacity",
+        "default": "90",
+        "required": false,
+        "sensitive": false
+      },
+      {
+        "key": "VLAN_CAPACITY_LOW_PCT",
+        "description": "Email VLAN admins that it is safe to reduce subnet size if monthly peak leases never exceed this percentage of the next smaller subnet",
+        "default": "80",
+        "required": false,
+        "sensitive": false
+      },
+      {
+        "key": "VLAN_CAPACITY_HIGH_COOLDOWN_HOURS",
+        "description": "Minimum hours between repeated high-utilization emails for the same VLAN",
+        "default": "24",
+        "required": false,
+        "sensitive": false
+      },
+      {
+        "key": "VLAN_CAPACITY_LOW_WINDOW_DAYS",
+        "description": "Observation window in days before sending a subnet-size reduction recommendation",
+        "default": "30",
+        "required": false,
+        "sensitive": false
+      }
+    ],
+    "remove": []
+  },
+  "db": {
+    "up": null,
+    "down": null
+  },
+  "post_update": {
+    "description": "Recreate the web container so docker-compose.yml passes the new VLAN_CAPACITY_* environment variables and starts the capacity monitor.",
+    "commands": [
+      "docker compose up -d web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Recreate the web container after rolling back.",
+    "commands": [
+      "docker compose up -d web"
+    ]
+  },
+  "notes": "All VLAN_CAPACITY_* variables are optional and default to 90% high-utilization alerts (24h cooldown) and 80% 30-day low-utilization reviews."
+}
