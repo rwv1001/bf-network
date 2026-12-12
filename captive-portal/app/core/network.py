@@ -91,8 +91,11 @@ def manage_dns_hijack(action: str, ip_address: str) -> bool:
     """
     # Wired-unregistered VLAN is covered by a subnet-wide ACL deny rule — never add per-IP hijacks.
     try:
-        from core.vlan_utils import get_wired_vlan_id
-        if int(ip_address.split('.')[2]) == get_wired_vlan_id():
+        from core.vlan_utils import get_wired_vlan_id, vlan_from_ip_any
+        resolved_vlan = vlan_from_ip_any(ip_address)
+        if resolved_vlan is None:
+            resolved_vlan = int(ip_address.split('.')[2])
+        if resolved_vlan == get_wired_vlan_id():
             logger.debug("manage_dns_hijack: skip %s for %s — wired unregistered VLAN uses subnet-wide block",
                          action, ip_address)
             return True
@@ -171,10 +174,13 @@ def manage_switch_acl(action: str, ip_address: str, vlan_id) -> bool:
     import os
 
     if not vlan_id and ip_address:
-        try:
-            vlan_id = int(ip_address.split('.')[2])
-        except (IndexError, ValueError):
-            vlan_id = None
+        from core.vlan_utils import vlan_from_ip_any
+        vlan_id = vlan_from_ip_any(ip_address)
+        if not vlan_id:
+            try:
+                vlan_id = int(ip_address.split('.')[2])
+            except (IndexError, ValueError):
+                vlan_id = None
 
     if not vlan_id:
         logger.error("manage_switch_acl: Unable to determine VLAN ID for %s", ip_address)

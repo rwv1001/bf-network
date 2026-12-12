@@ -343,11 +343,18 @@ def main():
         )
 
     # Wired-unregistered clients — single pool, no blocked split, hijack DNS
+    wired_prefix = vlan_prefix_map.get(wired_vlan, 24)
+    if wired_prefix not in (24, 23, 22, 21):
+        wired_prefix = 24
+    wired_net = ipaddress.IPv4Network(
+        f"{network_word}.{wired_vlan}.0/{wired_prefix}", strict=False
+    )
+    wired_last_host = (2 ** (32 - wired_prefix)) - 2
     subnet4.append({
-        "subnet": f"{network_word}.{wired_vlan}.0/24",
+        "subnet": str(wired_net),
         "id": wired_vlan,
         "pools": [
-            {"pool": f"{network_word}.{wired_vlan}.1 - {network_word}.{wired_vlan}.254"}
+            {"pool": f"{ip_at_offset(wired_net, 1)} - {ip_at_offset(wired_net, wired_last_host)}"}
         ],
         "interface": f"{wan_iface}.{wired_vlan}",
         "option-data": [

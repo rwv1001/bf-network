@@ -132,24 +132,27 @@ for VLAN_ID in $VLAN_LIST; do
     exit 1
   fi
 
-  FILE_PATH=$(ls -1 "$NETWORK_DIR"/*-eth0."${VLAN_ID}".network 2>/dev/null | head -n 1 || true)
   FILE_PATH=$(ls -1 "$NETWORK_DIR"/*-"${WAN_IFACE}"."${VLAN_ID}".network 2>/dev/null | head -n 1 || true)
   if [ -z "$FILE_PATH" ]; then
     FILE_PATH=$(ls -1 "$NETWORK_DIR"/*-vlan-"${VLAN_ID}".network 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -z "$FILE_PATH" ]; then
+    echo "No systemd-networkd .network file found for VLAN $VLAN_ID in $NETWORK_DIR" >&2
+    exit 1
   fi
 
   update_network_file "$FILE_PATH" "$ADDRESS"
   echo "Updated $FILE_PATH to Address=$ADDRESS"
 
   if command -v ip >/dev/null 2>&1; then
-    for existing in $($SUDO ip -4 addr show dev "${WAN_IFACE}.${VLAN_ID}}" | awk '/inet /{print $2}'); do
-      $SUDO ip addr del "$existing" dev "${WAN_IFACE}.${VLAN_ID}}" >/dev/null 2>&1 || true
+    for existing in $($SUDO ip -4 addr show dev "${WAN_IFACE}.${VLAN_ID}" | awk '/inet /{print $2}'); do
+      $SUDO ip addr del "$existing" dev "${WAN_IFACE}.${VLAN_ID}" >/dev/null 2>&1 || true
     done
-    $SUDO ip addr add "$ADDRESS" dev "${WAN_IFACE}.${VLAN_ID}}" >/dev/null 2>&1 || true
+    $SUDO ip addr add "$ADDRESS" dev "${WAN_IFACE}.${VLAN_ID}" >/dev/null 2>&1 || true
   fi
 
   if command -v networkctl >/dev/null 2>&1; then
-    $SUDO networkctl reconfigure "${WAN_IFACE}.${VLAN_ID}}" >/dev/null 2>&1 || true
+    $SUDO networkctl reconfigure "${WAN_IFACE}.${VLAN_ID}" >/dev/null 2>&1 || true
   fi
 done
 

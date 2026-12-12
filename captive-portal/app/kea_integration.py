@@ -718,6 +718,35 @@ class KeaIntegration:
         subnet_id = self._resolve_subnet_id(vlan)
         return self._find_available_registered_ip(vlan, subnet_id)
 
+    def get_leases_for_subnet(self, vlan: int) -> List[Dict[str, Any]]:
+        """Return all active Kea DHCPv4 leases in a VLAN's subnet."""
+        try:
+            subnet_id = self._resolve_subnet_id(vlan)
+            response = self._send_command({
+                "command": "lease4-get-all",
+                "service": ["dhcp4"],
+                "arguments": {"subnets": [subnet_id]},
+            })
+            if response.get("result") == 0:
+                return response.get("arguments", {}).get("leases", []) or []
+            return []
+        except Exception as exc:
+            logger.warning("get_leases_for_subnet(%s) failed: %s", vlan, exc)
+            return []
+
+    def delete_lease(self, ip_address: str) -> bool:
+        """Delete a single DHCPv4 lease by IP address."""
+        try:
+            response = self._send_command({
+                "command": "lease4-del",
+                "service": ["dhcp4"],
+                "arguments": {"ip-address": ip_address},
+            })
+            return response.get("result") == 0
+        except Exception as exc:
+            logger.warning("delete_lease(%s) failed: %s", ip_address, exc)
+            return False
+
     def _find_available_blocked_ip(self, vlan: int, subnet_id: int) -> Optional[str]:
         """
         Find an available IP in the blocked pool for the subnet.

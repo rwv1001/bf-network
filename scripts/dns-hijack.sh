@@ -203,14 +203,11 @@ remove_blocked_pool_rules() {
 refresh_blocked_pool_rules() {
     echo "Refreshing blocked pool DNS hijack rules..." >&2
 
-    # Remove all existing rules that DNAT port 53 to HIJACK_DNS_IP
+    # Remove only blocked-pool range DNAT rules (leaving per-IP hijack rules intact)
     $SUDO iptables -t nat -S PREROUTING | \
-        grep -E -- "--to-destination $HIJACK_DNS_IP:53" | \
+        grep -E -- "-m iprange --src-range .* --to-destination $HIJACK_DNS_IP:53" | \
         while read -r rule; do
-
-            # Convert the rule from -S format back to something we can delete
-            # This is more reliable than simple sed
-            del_rule=$(echo "$rule" | sed 's/^-A/-D/; s/ -m / /g')
+            del_rule=$(echo "$rule" | sed 's/^-A/-D/')
 
             if $SUDO iptables -t nat $del_rule 2>/dev/null; then
                 echo "Removed: $del_rule" >&2

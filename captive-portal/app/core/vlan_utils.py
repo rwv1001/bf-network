@@ -541,17 +541,32 @@ def update_kea_config(vlan_prefix_by_id: dict) -> None:
 
     subnets = config.get('Dhcp4', {}).get('subnet4', [])
     updated = 0
+    wired_vlan = get_wired_vlan_id()
+    mgmt_vlan = get_management_vlan_id()
 
     for subnet in subnets:
         vlan_id = subnet.get('id')
         if vlan_id not in vlan_prefix_by_id:
             continue
         prefix = vlan_prefix_by_id[vlan_id]
-        subnet_cidr, registered_pools, blocked_pool = build_pools_for_vlan(vlan_id, prefix)
-        subnet['subnet'] = subnet_cidr
-        subnet['pools'] = [{'pool': pool} for pool in registered_pools] + [
-            {'pool': blocked_pool, 'client-classes': ['BLOCKED']},
-        ]
+        if vlan_id in (wired_vlan, mgmt_vlan):
+            network = ipaddress.IPv4Network(
+                f"{_net_word()}.{vlan_id}.0/{prefix}", strict=False
+            )
+            last_host = (2 ** (32 - prefix)) - 2
+            subnet['subnet'] = str(network)
+            subnet['pools'] = [{
+                'pool': f"{ip_from_offset(network, 1)} - {ip_from_offset(network, last_host)}"
+            }]
+        else:
+            subnet_cidr, registered_pools, blocked_pool = build_pools_for_vlan(vlan_id, prefix)
+            subnet['subnet'] = subnet_cidr
+            subnet['pools'] = [
+                {'pool': blocked_pool, 'client-classes': ['BLOCKED']},
+            ] + [
+                {'pool': pool, 'client-classes': ['NOT_BLOCKED']}
+                for pool in registered_pools
+            ]
         updated += 1
 
     if not updated:

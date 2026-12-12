@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -21,21 +22,21 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request, session, url_for
 from flask_login import login_required
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 
 from extensions import db
 from core.switch import get_switch_hosts
-from models import ISPRouter, Setting, VlanMapping
+from models import Device, IPLease, ISPRouter, Setting, VlanMapping
 from core.auth import permission_required
 from core.network import (
-    reset_acl_baseline, reset_acl_queue_files, reset_dns_hijack_rules,
-    reset_pi_network_masks, 
+    manage_dns_hijack, reset_acl_baseline, reset_acl_queue_files,
+    reset_dns_hijack_rules, reset_pi_network_masks,
 )
 from core.vlan_utils import (
     FIXED_VLAN_STATUSES, POOL_PREFIX_CHOICES, POOL_PREFIX_STATUSES,
     WIRED_UNREGISTERED_STATUS, get_management_vlan_id, get_vlan_entries, get_vlan_map,
-    get_vlan_prefix_map, parse_valid_vlan_ids, parse_visible_vlans,
-    update_kea_config, restart_kea_container,
+    get_vlan_prefix_map, get_wired_vlan_id, parse_valid_vlan_ids, parse_visible_vlans,
+    pool_bounds_for_prefix, update_kea_config, restart_kea_container,
 )
 from core.hp5130_policy import write_hp5130_policy_file
 
@@ -126,46 +127,205 @@ def _parse_external_vlan_subnets() -> list:
     return out
 
 
+def _validate_vlan_prefix_alignment(vlan_id: int, prefix: int, network_word: str = None):
+    """Return an error message if vlan_id is not aligned to the prefix boundary."""
+    if network_word is None:
+        network_word = os.getenv('NETWORK_WORD', '192.168')
+    block = 2 ** (24 - prefix)
+    if vlan_id % block != 0:
+        lo = (vlan_id // block) * block
+        hi = lo + block
+        suggestion = f"{lo} or {hi}" if hi <= 255 else str(lo)
+        return (
+            f"VLAN {vlan_id} cannot use /{prefix}: VLAN ID must be a multiple of "
+            f"{block} (e.g. {suggestion}) so the subnet stays aligned at "
+            f"{network_word}.{vlan_id}.0/{prefix}."
+        )
+    if vlan_id + block - 1 > 255:
+        return (
+            f"VLAN {vlan_id} cannot use /{prefix}: subnet exceeds the third-octet "
+            f"limit (255)."
+        )
+    return None
+
+
+def _valid_fixed_ip_range(vlan_id: int, prefix: int, network_word: str = None,
+                          wired_vlan: int = None, mgmt_vlan: int = None):
+    """Return (network, valid_start_ip, valid_end_ip) for fixed IP reservations."""
+    if network_word is None:
+        network_word = os.getenv('NETWORK_WORD', '192.168')
+    if wired_vlan is None:
+        wired_vlan = get_wired_vlan_id()
+    if mgmt_vlan is None:
+        mgmt_vlan = get_management_vlan_id()
+    network = ipaddress.IPv4Network(f"{network_word}.{int(vlan_id)}.0/{int(prefix)}", strict=False)
+    if int(vlan_id) in (int(wired_vlan), int(mgmt_vlan)):
+        start_offset = 1
+        end_offset = (2 ** (32 - int(prefix))) - 2
+    else:
+        start_offset, end_offset, _, _ = pool_bounds_for_prefix(int(prefix))
+    base = int(network.network_address)
+    return (
+        network,
+        ipaddress.IPv4Address(base + start_offset),
+        ipaddress.IPv4Address(base + end_offset),
+    )
+
+
+def _find_out_of_range_fixed_ips(
+    devices,
+    vlan_map: dict,
+    old_prefix_by_status: dict,
+    new_prefix_by_status: dict,
+    network_word: str = None,
+    wired_vlan: int = None,
+    mgmt_vlan: int = None,
+) -> list:
+    """
+    Check whether any Device.fixed_ip would fall outside the new valid
+    (non-blocked) range after a subnet prefix change.
+
+    Returns a list of human-readable error strings specifying the affected
+    devices and the valid IP range they must be reassigned to.
+    """
+    if network_word is None:
+        network_word = os.getenv('NETWORK_WORD', '192.168')
+    if wired_vlan is None:
+        wired_vlan = get_wired_vlan_id()
+    if mgmt_vlan is None:
+        mgmt_vlan = get_management_vlan_id()
+
+    errors = []
+    for status, vlan_id in vlan_map.items():
+        if not vlan_id:
+            continue
+        old_prefix = int(old_prefix_by_status.get(status, 24) or 24)
+        new_prefix = int(new_prefix_by_status.get(status, 24) or 24)
+        if new_prefix == old_prefix:
+            continue
+
+        try:
+            old_net = ipaddress.IPv4Network(
+                f"{network_word}.{int(vlan_id)}.0/{old_prefix}", strict=False
+            )
+            new_net, valid_start, valid_end = _valid_fixed_ip_range(
+                vlan_id, new_prefix, network_word=network_word,
+                wired_vlan=wired_vlan, mgmt_vlan=mgmt_vlan,
+            )
+        except ValueError:
+            continue
+
+        conflicts = []
+        for dev in devices:
+            ip_raw = (getattr(dev, 'fixed_ip', None) or '').strip()
+            if not ip_raw:
+                continue
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_raw)
+            except ValueError:
+                continue
+
+            dev_vlan = getattr(dev, 'assigned_vlan', None) or getattr(dev, 'current_vlan', None)
+            belongs = (dev_vlan == vlan_id) or (ip_obj in old_net)
+            if not belongs:
+                continue
+
+            if ip_obj not in new_net:
+                reason = "outside new subnet"
+            elif ip_obj in (new_net.network_address, new_net.broadcast_address):
+                reason = "network/broadcast address"
+            elif not (valid_start <= ip_obj <= valid_end):
+                reason = "inside new blocked pool"
+            else:
+                continue
+
+            mac = getattr(dev, 'mac_address', '') or 'unknown MAC'
+            name = (getattr(dev, 'device_name', None) or '').strip()
+            label = f"{mac}, {name}" if name else mac
+            conflicts.append(f"{ip_raw} ({label} — {reason})")
+
+        if conflicts:
+            errors.append(
+                f"Cannot resize VLAN {vlan_id} ({status}) to {new_net}: "
+                f"{len(conflicts)} fixed IP reservation(s) would become invalid: "
+                f"{'; '.join(conflicts)}. "
+                f"Reassign them to the valid range {valid_start} - {valid_end} "
+                f"before downsizing the subnet."
+            )
+    return errors
+
+
 def _collect_internal_networks(prefix_by_status: dict) -> list:
     """
-    Build IPv4Network list for Kea-managed pools:
+    Build (label, IPv4Network) list for Kea-managed pools:
     NETWORK_WORD.{vlan_id}.0/{prefix}
     """
     network_word = os.getenv('NETWORK_WORD', '192.168')
     vlan_map = get_vlan_map()
     nets = []
+    seen_vids = set()
     for status, vlan_id in vlan_map.items():
         prefix = int(prefix_by_status.get(status, 24) or 24)
         if prefix not in (24, 23, 22, 21):
             prefix = 24
         try:
-            nets.append(
-                ipaddress.ip_network(f'{network_word}.{int(vlan_id)}.0/{prefix}', strict=False)
-            )
+            vid = int(vlan_id)
+            nets.append((
+                f"VLAN {vid} ({status})",
+                ipaddress.ip_network(f'{network_word}.{vid}.0/{prefix}', strict=False),
+            ))
+            seen_vids.add(vid)
         except ValueError:
             continue
-    # Management / wired defaults if present in env
-    for env_key, default_vid in (('MANAGEMENT_VLAN', 99), ('WIRED_VLAN', 250)):
+    # Management / wired defaults if not already represented in vlan_map
+    for env_key, default_vid, label in (
+        ('MANAGEMENT_VLAN', 99, 'management'),
+        ('WIRED_VLAN', 250, WIRED_UNREGISTERED_STATUS),
+    ):
         try:
             vid = int(os.getenv(env_key, str(default_vid)))
         except ValueError:
             continue
+        if vid in seen_vids:
+            continue
         try:
-            nets.append(ipaddress.ip_network(f'{network_word}.{vid}.0/24', strict=False))
+            prefix = int(prefix_by_status.get(label, 24) or 24)
+            if prefix not in (24, 23, 22, 21):
+                prefix = 24
+            nets.append((
+                f"VLAN {vid} ({label})",
+                ipaddress.ip_network(f'{network_word}.{vid}.0/{prefix}', strict=False),
+            ))
+            seen_vids.add(vid)
         except ValueError:
             continue
     return nets
 
 
 def _find_subnet_overlaps(networks: list) -> list:
-    """Return list of (net_a, net_b) pairs that overlap (skip identical duplicates)."""
+    """
+    Return list of overlapping subnet descriptions.
+
+    Accepts either (label, IPv4Network) tuples or bare IPv4Network objects.
+    Two distinct owners resolving to the exact same network ARE treated as an
+    overlap (only identical owner+network duplicates are skipped).
+    """
+    normalized = []
+    for item in networks:
+        if isinstance(item, tuple) and len(item) == 2:
+            normalized.append((str(item[0]), item[1]))
+        else:
+            normalized.append((str(item), item))
+
     overlaps = []
-    for i, a in enumerate(networks):
-        for b in networks[i + 1:]:
-            if a == b:
+    for i, (label_a, net_a) in enumerate(normalized):
+        for label_b, net_b in normalized[i + 1:]:
+            if label_a == label_b and net_a == net_b:
                 continue
-            if a.overlaps(b):
-                overlaps.append((str(a), str(b)))
+            if net_a.overlaps(net_b):
+                desc_a = f"{label_a} ({net_a})" if label_a != str(net_a) else str(net_a)
+                desc_b = f"{label_b} ({net_b})" if label_b != str(net_b) else str(net_b)
+                overlaps.append((desc_a, desc_b))
     return overlaps
 
 
@@ -173,25 +333,141 @@ def _proposed_networks_for_overlap_check(prefix_by_status: dict) -> list:
     """
     Collect every subnet that must not overlap after a VLAN / prefix save:
       - Kea-managed internal pools (NETWORK_WORD.{vlan}.0/{prefix})
-      - management + wired /24
+      - management + wired subnets
       - external upstream-DHCP subnets from EXTERNAL_VLAN_SUBNETS
       - ISP router subnets from the DB (when available)
     """
     nets = list(_collect_internal_networks(prefix_by_status))
-    for _vid, ext_net in _parse_external_vlan_subnets():
-        nets.append(ext_net)
+    for vid, ext_net in _parse_external_vlan_subnets():
+        nets.append((f"External VLAN {vid}", ext_net))
     try:
         for router in ISPRouter.query.all():
             subnet = getattr(router, 'subnet', None)
             if not subnet:
                 continue
             try:
-                nets.append(ipaddress.ip_network(str(subnet).strip(), strict=False))
+                rname = getattr(router, 'name', None) or f"id={getattr(router, 'id', '?')}"
+                nets.append((
+                    f"ISP router {rname}",
+                    ipaddress.ip_network(str(subnet).strip(), strict=False),
+                ))
             except ValueError:
                 continue
     except Exception:
         pass
     return nets
+
+
+def _cleanup_invalid_leases_for_prefix_changes(changed_prefix_specs: list) -> dict:
+    """
+    Purge Kea leases, DB ip_leases, stale Device.ip_address values, DNS hijack
+    rules, and acl_rule_allocations for IPs invalidated by a subnet prefix change
+    (either outside the new subnet or flipped between registered and blocked pools).
+
+    changed_prefix_specs: list of (vlan_id, old_prefix, new_prefix)
+    """
+    from kea_integration import get_kea_client
+
+    summary = {'kea_deleted': 0, 'db_deleted': 0}
+    if not changed_prefix_specs:
+        return summary
+
+    network_word = os.getenv('NETWORK_WORD', '192.168')
+    wired_vlan = get_wired_vlan_id()
+    mgmt_vlan = get_management_vlan_id()
+
+    kea = None
+    try:
+        kea_socket = os.getenv('KEA_CONTROL_SOCKET', '/kea/sockets/kea4-ctrl-socket')
+        kea = get_kea_client(control_socket=kea_socket)
+    except Exception as exc:
+        logger.warning("Lease cleanup: Kea control socket unavailable: %s", exc)
+
+    for vlan_id, old_prefix, new_prefix in changed_prefix_specs:
+        try:
+            new_net = ipaddress.IPv4Network(
+                f"{network_word}.{int(vlan_id)}.0/{int(new_prefix)}", strict=False
+            )
+        except ValueError:
+            continue
+
+        is_special = int(vlan_id) in (int(wired_vlan), int(mgmt_vlan))
+        if not is_special:
+            old_reg_s, old_reg_e, old_blk_s, old_blk_e = pool_bounds_for_prefix(int(old_prefix))
+            new_reg_s, new_reg_e, new_blk_s, new_blk_e = pool_bounds_for_prefix(int(new_prefix))
+            old_net = ipaddress.IPv4Network(
+                f"{network_word}.{int(vlan_id)}.0/{int(old_prefix)}", strict=False
+            )
+        else:
+            old_net = None
+
+        def _ip_invalid_for_lease(ip_str: str, from_blocked=None) -> bool:
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_str)
+            except ValueError:
+                return True
+            if ip_obj not in new_net:
+                return True
+            if ip_obj in (new_net.network_address, new_net.broadcast_address):
+                return True
+            if not is_special:
+                new_off = int(ip_obj) - int(new_net.network_address)
+                in_new_blocked = (new_blk_s <= new_off <= new_blk_e)
+                if from_blocked is not None:
+                    return bool(from_blocked) != in_new_blocked
+                if old_net is not None and ip_obj in old_net:
+                    old_off = int(ip_obj) - int(old_net.network_address)
+                    in_old_blocked = (old_blk_s <= old_off <= old_blk_e)
+                    return in_old_blocked != in_new_blocked
+            return False
+
+        # 1. Purge invalid leases from Kea memfile before Kea restarts
+        if kea:
+            for klease in kea.get_leases_for_subnet(int(vlan_id)):
+                ip_str = (klease.get('ip-address') or '').strip()
+                if not ip_str:
+                    continue
+                if _ip_invalid_for_lease(ip_str, from_blocked=None):
+                    if kea.delete_lease(ip_str):
+                        summary['kea_deleted'] += 1
+
+        # 2. Purge stale DB ip_leases, clear Device.ip_address, and remove stale ACL/hijack state
+        stale_ips = set()
+        for lease in IPLease.query.filter(IPLease.vlan_id == int(vlan_id)).all():
+            ip_str = (lease.ip_address or '').strip()
+            if not ip_str:
+                continue
+            if _ip_invalid_for_lease(ip_str, from_blocked=bool(lease.from_blocked_pool)):
+                stale_ips.add(ip_str)
+                if lease.dns_hijacked:
+                    try:
+                        manage_dns_hijack('unhijack', ip_str)
+                    except Exception as exc:
+                        logger.warning("Lease cleanup: unhijack failed for %s: %s", ip_str, exc)
+                db.session.delete(lease)
+                summary['db_deleted'] += 1
+
+        for ip_str in stale_ips:
+            Device.query.filter(Device.ip_address == ip_str).update(
+                {'ip_address': None}, synchronize_session=False
+            )
+            try:
+                db.session.execute(
+                    text("DELETE FROM acl_rule_allocations WHERE ip_address = :ip"),
+                    {'ip': ip_str},
+                )
+            except Exception as exc:
+                logger.warning("Lease cleanup: acl_rule_allocations cleanup failed for %s: %s", ip_str, exc)
+
+        if stale_ips:
+            try:
+                db.session.commit()
+            except Exception as exc:
+                db.session.rollback()
+                logger.warning("Lease cleanup: DB commit failed for VLAN %s: %s", vlan_id, exc)
+
+    logger.info("Prefix change lease cleanup: %s", summary)
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +596,7 @@ def vlan_config():
                 db.session.add(mapping)
 
         # Pool prefix settings
+        old_prefix_by_status = {}
         prefix_by_status = {}
         prefix_changed = False
         changed_statuses = []
@@ -331,6 +608,7 @@ def vlan_config():
                 previous_prefix = 24
             if previous_prefix not in POOL_PREFIX_CHOICES:
                 previous_prefix = 24
+            old_prefix_by_status[status] = previous_prefix
             raw = request.form.get(f'prefix_{status}', '24')
             try:
                 prefix = int(raw)
@@ -343,6 +621,38 @@ def vlan_config():
                 changed_statuses.append(status)
             Setting.set_value(f'vlan_prefix_{status}', str(prefix))
             prefix_by_status[status] = prefix
+
+        # Flush pending VlanMapping changes so validation queries see the proposed state
+        db.session.flush()
+        proposed_vlan_map = get_vlan_map()
+
+        # Reject unaligned (vlan_id, prefix) combinations that would silently shift
+        # the subnet base address and mismatch DHCP routers vs switch SVI IPs.
+        for status, vlan_id in proposed_vlan_map.items():
+            prefix = int(prefix_by_status.get(status, 24) or 24)
+            if prefix != 24:
+                align_err = _validate_vlan_prefix_alignment(int(vlan_id), prefix)
+                if align_err:
+                    errors.append(align_err)
+
+        # Reject downsizing / resizing if any device has a fixed IP reservation
+        # that would fall outside the new valid (non-blocked) range.
+        if prefix_changed:
+            try:
+                fixed_devices = (
+                    Device.query
+                    .filter(Device.fixed_ip.isnot(None), Device.fixed_ip != '')
+                    .all()
+                )
+                errors.extend(_find_out_of_range_fixed_ips(
+                    fixed_devices,
+                    proposed_vlan_map,
+                    old_prefix_by_status,
+                    prefix_by_status,
+                ))
+            except Exception as exc:
+                logger.exception('Fixed IP range check failed')
+                errors.append(f'Fixed IP range check failed: {exc}')
 
         # Reject saves that would make any managed subnet overlap another
         # (internal pools vs each other, vs external upstream-DHCP VLANs, vs ISP subnets).
@@ -388,14 +698,20 @@ def vlan_config():
             bool((entry.visible_vlans or '').strip())
             for entry in VlanMapping.query.all()
         )
-        _vlan_prefix_by_id  = {}
-        _changed_vlan_ids   = []
-        for _status, _prefix in prefix_by_status.items():
-            _vid = _vlan_map.get(_status)
-            if _vid:
-                _vlan_prefix_by_id[_vid] = _prefix
-                if _status in _changed_statuses:
-                    _changed_vlan_ids.append(_vid)
+        # Include ALL mapped VLANs so vlan-prefix-map.txt never drops VLANs not
+        # listed in POOL_PREFIX_STATUSES.
+        _vlan_prefix_by_id    = {}
+        _changed_vlan_ids     = []
+        _changed_prefix_specs = []
+        for _status, _vid in _vlan_map.items():
+            if not _vid:
+                continue
+            _new_pfx = int(prefix_by_status.get(_status, 24) or 24)
+            _old_pfx = int(old_prefix_by_status.get(_status, 24) or 24)
+            _vlan_prefix_by_id[_vid] = _new_pfx
+            if _status in _changed_statuses:
+                _changed_vlan_ids.append(_vid)
+                _changed_prefix_specs.append((_vid, _old_pfx, _new_pfx))
 
         _push_job_id = secrets.token_hex(16)
         session['vlan_push_job_id'] = _push_job_id
@@ -403,7 +719,6 @@ def vlan_config():
         def _background_vlan_push():
             from app import app as _app
             from core.vlan_utils import sync_mdns_reflector
-            from subprocess import run
             _errors = []
             rdb = _pihole_redis()
 
@@ -424,7 +739,24 @@ def vlan_config():
                         if _hp5130_policy_write_error:
                             _errors.append(f'HP5130 policy JSON: {_hp5130_policy_write_error}')
 
-                        # Run full ACL + PBR + NQA baseline when anything relevant changed
+                        # 1. Write new Kea config BEFORE baseline push so
+                        #    hp5130-acl-baseline.sh reads the updated BLOCKED pools.
+                        try:
+                            update_kea_config(_vlan_prefix_by_id)
+                        except Exception as exc:
+                            logger.warning("BG Kea config write failed: %s", exc)
+                            _errors.append(f'Kea config: {exc}')
+
+                        # 2. Purge leases invalidated by subnet prefix changes
+                        #    before re-applying IP blocks or restarting Kea.
+                        if _changed_prefix_specs:
+                            try:
+                                _cleanup_invalid_leases_for_prefix_changes(_changed_prefix_specs)
+                            except Exception as exc:
+                                logger.warning("BG lease cleanup failed: %s", exc)
+                                _errors.append(f'Lease cleanup: {exc}')
+
+                        # 3. Run full ACL + PBR + NQA baseline when anything relevant changed
                         if _pbr_changes or _prefix_changed or _visibility_changed or _doh_changed:
                             ok = reset_acl_baseline()
                             if not ok:
@@ -443,7 +775,7 @@ def vlan_config():
                                 logger.exception("Failed to refresh Pi trunk VLANs: %s", exc)
                                 _errors.append(f'Pi trunk VLAN refresh failed: {exc}')
 
-                        # 2. Re-apply per-device blocks AFTER the baseline
+                        # 4. Re-apply per-device blocks AFTER the baseline
                         #    (this is critical — baseline would have wiped them)
                         try:
                             from core.network import reapply_all_ip_blocks
@@ -453,18 +785,12 @@ def vlan_config():
                                 _errors.append(f'IP block re-apply had {failed} failures')
                         except Exception as exc:
                             logger.exception("Failed to re-apply IP blocks in background: %s", exc)
-                            _errors.append(f'IP block re-apply failed: {exc}')                    
+                            _errors.append(f'IP block re-apply failed: {exc}')
 
-                        # Write new Kea config
-                        try:
-                            update_kea_config(_vlan_prefix_by_id)
-                        except Exception as exc:
-                            logger.warning("BG Kea config write failed: %s", exc)
-                            _errors.append(f'Kea config: {exc}')
-
-                        # Interface masks (only needed on prefix change)
+                        # 5. Interface masks + blocked-pool DNS hijack (only on prefix change)
                         if _prefix_changed:
-                            reset_pi_network_masks(_changed_vlan_ids)
+                            if not reset_pi_network_masks(_changed_vlan_ids):
+                                _errors.append('Pi network mask update failed')
                             try:
                                 script_path = os.getenv('DNS_SCRIPT', '/scripts/dns-hijack.sh')
                                 if os.path.isfile(script_path):
@@ -489,7 +815,7 @@ def vlan_config():
                             except Exception as exc:
                                 logger.warning("Error refreshing blocked-pool DNS hijack: %s", exc)
 
-                        # Restart Kea
+                        # 6. Restart Kea
                         try:
                             restart_kea_container()
                         except Exception as exc:
