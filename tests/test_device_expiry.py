@@ -226,6 +226,82 @@ class DeviceExpiryScopeTests(TestCase):
         self.assertIsNone(cidr_fn('10.7.11.*'))
         self.assertIsNone(cidr_fn('not/a/cidr'))
 
+    def test_upsert_iplease_preserves_lease_start_on_renewal_and_history_after_expiry(self):
+        from datetime import datetime, timedelta
+
+        rows = []
+
+        class FakeCol:
+            def __eq__(self, o): return ('eq', o)
+            def __gt__(self, o): return ('gt', o)
+            def desc(self): return 'desc'
+
+        class FakeIPLease:
+            mac_address = FakeCol()
+            ip_address = FakeCol()
+            lease_expiry = FakeCol()
+            lease_start = FakeCol()
+
+            def __init__(self, **kw):
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+            class _Query:
+                def filter(self, *conds):
+                    mac = conds[0][1]
+                    ip = conds[1][1]
+                    now = conds[2][1]
+                    matches = [
+                        r for r in rows
+                        if r.mac_address == mac and r.ip_address == ip and r.lease_expiry > now
+                    ]
+                    matches.sort(key=lambda r: r.lease_start, reverse=True)
+                    return SimpleNamespace(
+                        order_by=lambda *a: SimpleNamespace(first=lambda: matches[0] if matches else None)
+                    )
+
+            query = _Query()
+
+        class FakeSession:
+            def add(self, obj):
+                rows.append(obj)
+            def commit(self):
+                pass
+
+        upsert = extract_function(
+            DEVICE_UTILS_PY,
+            'upsert_iplease',
+            {
+                'datetime': datetime,
+                'IPLease': FakeIPLease,
+                'db': SimpleNamespace(session=FakeSession()),
+            },
+        )
+
+        t0 = datetime.utcnow() - timedelta(hours=2)
+        exp1 = datetime.utcnow() + timedelta(hours=1)
+        # 1. Initial lease insert
+        upsert('aa:bb:cc:dd:ee:01', '10.7.11.20', 11, t0, exp1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].lease_start, t0)
+
+        # 2. Renewal while still active -> preserves original lease_start t0, extends expiry
+        t1 = datetime.utcnow()
+        exp2 = datetime.utcnow() + timedelta(hours=12)
+        upsert('aa:bb:cc:dd:ee:01', '10.7.11.20', 11, t1, exp2)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].lease_start, t0)
+        self.assertEqual(rows[0].lease_expiry, exp2)
+
+        # 3. After lease expires, a new lease creates a new row so old history stays intact
+        rows[0].lease_expiry = datetime.utcnow() - timedelta(minutes=5)
+        t2 = datetime.utcnow()
+        exp3 = datetime.utcnow() + timedelta(hours=12)
+        upsert('aa:bb:cc:dd:ee:01', '10.7.11.20', 11, t2, exp3)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].lease_start, t0)
+        self.assertEqual(rows[1].lease_start, t2)
+
 
 if __name__ == '__main__':
     main()

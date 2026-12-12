@@ -81,13 +81,25 @@ def get_active_iplease(mac_address: str):
 
 def upsert_iplease(mac_address, ip_address, vlan_id, lease_start, lease_expiry,
                    from_blocked_pool=False, dns_hijacked=False, commit=True):
-    """Create or update an IPLease row for (mac_address, ip_address)."""
-    lease = IPLease.query.filter_by(
-        mac_address=mac_address, ip_address=ip_address
-    ).first()
+    """Create or extend an active IPLease row for (mac_address, ip_address).
+
+    Preserves lease_start on renewals of a still-active lease so historical
+    DNS/NAT traffic attribution is never broken; inserts a new row if any prior
+    lease for that pair has already expired.
+    """
+    now = datetime.utcnow()
+    lease = (
+        IPLease.query
+        .filter(
+            IPLease.mac_address == mac_address,
+            IPLease.ip_address == ip_address,
+            IPLease.lease_expiry > now,
+        )
+        .order_by(IPLease.lease_start.desc())
+        .first()
+    )
     if lease:
         lease.vlan_id = vlan_id
-        lease.lease_start = lease_start
         lease.lease_expiry = lease_expiry
         lease.from_blocked_pool = from_blocked_pool
         lease.dns_hijacked = dns_hijacked
@@ -108,14 +120,17 @@ def upsert_iplease(mac_address, ip_address, vlan_id, lease_start, lease_expiry,
 
 
 def expire_iplease(mac_address: str, ip_address: str, commit: bool = True):
-    """Mark a specific IPLease as expired (set lease_expiry to now)."""
-    lease = IPLease.query.filter_by(
-        mac_address=mac_address, ip_address=ip_address
-    ).first()
-    if lease:
-        lease.lease_expiry = datetime.utcnow()
-        if commit:
-            db.session.commit()
+    """Mark active IPLease rows for (mac_address, ip_address) as expired."""
+    now = datetime.utcnow()
+    leases = IPLease.query.filter(
+        IPLease.mac_address == mac_address,
+        IPLease.ip_address == ip_address,
+        IPLease.lease_expiry > now,
+    ).all()
+    for lease in leases:
+        lease.lease_expiry = now
+    if leases and commit:
+        db.session.commit()
     return lease
 
 

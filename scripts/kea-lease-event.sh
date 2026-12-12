@@ -115,19 +115,21 @@ UPDATE devices
    AND assigned_vlan <> ${VLAN_ID};
 ENDSQL
 
-        # ── Table 7: upsert ip_leases row ─────────────────────────────────────
-        # ip_leases has no UNIQUE constraint on (mac_address, ip_address), so
-        # we simulate an upsert with a transaction: UPDATE then INSERT WHERE NOT EXISTS.
+        # ── Table 7: upsert active ip_leases row ──────────────────────────────
+        # Preserve lease_start on renewals of a still-active lease so historical
+        # DNS/NAT lookups remain attributed to this MAC/user. If no active lease
+        # exists (new lease or previous lease already expired), insert a new row
+        # so prior lease history is never overwritten.
         $PSQL <<ENDSQL
 BEGIN;
 UPDATE ip_leases
    SET vlan_id           = ${VLAN_ID},
-       lease_start       = NOW(),
        lease_expiry      = '${EXPIRY}',
        from_blocked_pool = ${FROM_BLOCKED_POOL},
        dns_hijacked      = ${DNS_HIJACKED}
- WHERE mac_address = '${MAC_ADDRESS}'
-   AND ip_address  = '${IP_ADDRESS}';
+ WHERE mac_address  = '${MAC_ADDRESS}'
+   AND ip_address   = '${IP_ADDRESS}'
+   AND lease_expiry > NOW();
 INSERT INTO ip_leases
     (ip_address, vlan_id, mac_address, lease_start, lease_expiry,
      from_blocked_pool, dns_hijacked)
@@ -135,8 +137,9 @@ SELECT '${IP_ADDRESS}', ${VLAN_ID}, '${MAC_ADDRESS}',
        NOW(), '${EXPIRY}', ${FROM_BLOCKED_POOL}, ${DNS_HIJACKED}
 WHERE NOT EXISTS (
     SELECT 1 FROM ip_leases
-     WHERE mac_address = '${MAC_ADDRESS}'
-       AND ip_address  = '${IP_ADDRESS}'
+     WHERE mac_address  = '${MAC_ADDRESS}'
+       AND ip_address   = '${IP_ADDRESS}'
+       AND lease_expiry > NOW()
 );
 COMMIT;
 ENDSQL
@@ -172,11 +175,12 @@ ENDSQL
         ;;
 
     expire)
-        # ── Table 7: mark ip_leases row as expired ────────────────────────────
+        # ── Table 7: mark active ip_leases row as expired (preserve history) ──
         $PSQL -c "UPDATE ip_leases
                      SET lease_expiry = NOW()
-                   WHERE mac_address = '${MAC_ADDRESS}'
-                     AND ip_address  = '${IP_ADDRESS}';"
+                   WHERE mac_address  = '${MAC_ADDRESS}'
+                     AND ip_address   = '${IP_ADDRESS}'
+                     AND lease_expiry > NOW();"
 
         # ── Table 6: update last_seen ─────────────────────────────────────────
         $PSQL -c "UPDATE devices
