@@ -7,9 +7,20 @@ PORTAL_IP="${PORTAL_IP:?PORTAL_IP required}"
 USER_VLAN_MIN="${USER_VLAN_MIN:?USER_VLAN_MIN is required}"
 USER_VLAN_MAX="${USER_VLAN_MAX:?USER_VLAN_MAX is required}"
 
+# UniFi OS 1.x uses /mnt/data; UniFi OS 2.x+ uses /data.
+if [ -d /mnt/data ]; then
+    DATA_DIR="/mnt/data"
+elif [ -d /data ]; then
+    DATA_DIR="/data"
+else
+    echo "ERROR: Neither /mnt/data nor /data exists" >&2
+    exit 1
+fi
+
 echo "=== UDM NAT Logger Persistent Installation ==="
+echo "Using persistent data directory: ${DATA_DIR}"
 echo "Creating NAT logger script..."
-cat > /mnt/data/nat_logger.sh << 'NATEOF'
+cat > "${DATA_DIR}/nat_logger.sh" << 'NATEOF'
 #!/bin/sh
 # Read the two conntrack tuples. The reply tuple's destination is the SNAT
 # address and port. Do not label multicast/non-NAT entries as SNAT.
@@ -76,14 +87,14 @@ sed -i \
     -e "s|__PORTAL_IP__|${PORTAL_IP}|" \
     -e "s|__USER_VLAN_MIN__|${USER_VLAN_MIN}|" \
     -e "s|__USER_VLAN_MAX__|${USER_VLAN_MAX}|" \
-    /mnt/data/nat_logger.sh
-chmod +x /mnt/data/nat_logger.sh
+    "${DATA_DIR}/nat_logger.sh"
+chmod +x "${DATA_DIR}/nat_logger.sh"
 
 echo "Creating boot script..."
-mkdir -p /mnt/data/on_boot.d
-cat > /mnt/data/on_boot.d/20-nat-logger.sh << 'BOOTEOF'
+mkdir -p "${DATA_DIR}/on_boot.d"
+cat > "${DATA_DIR}/on_boot.d/20-nat-logger.sh" << 'BOOTEOF'
 #!/bin/sh
-SCRIPT="/mnt/data/nat_logger.sh"
+SCRIPT="__DATA_DIR__/nat_logger.sh"
 PIDFILE="/var/run/nat_logger.pid"
 if [ -f "$PIDFILE" ]; then
     old_pid=$(cat "$PIDFILE")
@@ -103,8 +114,9 @@ setsid "$SCRIPT" >/dev/null 2>&1 &
 echo $! > "$PIDFILE"
 echo "NAT logger started (PID $(cat "$PIDFILE"))"
 BOOTEOF
-chmod +x /mnt/data/on_boot.d/20-nat-logger.sh
-/mnt/data/on_boot.d/20-nat-logger.sh
+sed -i "s|__DATA_DIR__|${DATA_DIR}|g" "${DATA_DIR}/on_boot.d/20-nat-logger.sh"
+chmod +x "${DATA_DIR}/on_boot.d/20-nat-logger.sh"
+"${DATA_DIR}/on_boot.d/20-nat-logger.sh"
 echo "=== Installation complete ==="
 echo "NAT logger forwarding to ${PORTAL_IP}:514"
 echo "View events on syslog server with grep 'NAT-Logger'"
