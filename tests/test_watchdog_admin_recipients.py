@@ -284,6 +284,32 @@ class AdminLoginNextRedirectTests(TestCase):
         r3 = login_fn()
         self.assertEqual(r3, ('redirect', '/admin/approve-request/tok99'))
 
+    def test_mfa_verify_when_already_authenticated_redirects_without_session_expired_flash(self):
+        safe_next = extract_function(MANAGE_ADMINS_PY, '_get_safe_next_url', {'urlsplit': urlsplit})
+        flashed = []
+        bindings = {
+            'logger': logging.getLogger('test_mfa_authed'),
+            'session': {},
+            'current_user': SimpleNamespace(is_authenticated=True),
+            'flash': lambda msg, cat='info': flashed.append((cat, msg)),
+            'redirect': lambda url: ('redirect', url),
+            'url_for': lambda ep, **kw: f'/{ep}',
+            '_get_safe_next_url': safe_next,
+        }
+        saved_pyotp = sys.modules.get('pyotp')
+        sys.modules['pyotp'] = SimpleNamespace()
+        try:
+            mfa_fn = extract_function(MANAGE_ADMINS_PY, 'mfa_verify', bindings)
+            res = mfa_fn()
+        finally:
+            if saved_pyotp is None:
+                sys.modules.pop('pyotp', None)
+            else:
+                sys.modules['pyotp'] = saved_pyotp
+
+        self.assertEqual(res, ('redirect', '/admin.dashboard.index'))
+        self.assertEqual(flashed, [])
+
 
 if __name__ == '__main__':
     main()

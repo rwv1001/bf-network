@@ -392,6 +392,10 @@ def mfa_setup():
 def mfa_verify():
     import pyotp
 
+    if current_user and current_user.is_authenticated:
+        next_url = _get_safe_next_url(session.pop('post_login_next', None))
+        return redirect(next_url or url_for('admin.dashboard.index'))
+
     logger.info("[MFA_VERIFY] Page reached")
     logger.info(f"[MFA_VERIFY] Session keys: {list(session.keys())}")
     logger.info(f"[MFA_VERIFY] mfa_admin_id present: {'mfa_admin_id' in session}")
