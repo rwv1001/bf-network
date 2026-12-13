@@ -322,7 +322,7 @@
                 <th>Role</th>
                 <th style="width:120px">Notes</th>
                 <th style="width:60px">Link</th>
-                <th style="width:120px">Last Seen</th>
+                <th style="width:120px">Last Seen Up</th>
             </tr>
         </thead>
         <tbody>
@@ -387,9 +387,9 @@
             </td>
             <td>
                 <span class="last-seen" data-seen-host="{{ host }}" data-seen-port="{{ port.port_name }}">
-                    {% if port.last_discovered %}
-                        {{ port.last_discovered.strftime('%d %b %H:%M') }}
-                    {% else %}—{% endif %}
+                    {% if port.last_seen_up %}
+                        {{ port.last_seen_up.strftime('%d %b %H:%M') }}
+                    {% else %}Never{% endif %}
                 </span>
             </td>
         </tr>
@@ -668,7 +668,7 @@ async function refreshLinkStatuses(force) {
                     const seenEl = document.querySelector(
                         `span[data-seen-host="${CSS.escape(host)}"][data-seen-port="${CSS.escape(portName)}"]`
                     );
-                    if (seenEl && info.last_discovered) seenEl.textContent = info.last_discovered;
+                    if (seenEl && info.last_seen_up) seenEl.textContent = info.last_seen_up;
                 });
             });
             if (linkRefreshStatus) {

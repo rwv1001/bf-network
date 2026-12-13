@@ -1,0 +1,30 @@
+{
+  "description": "Track switch_ports.last_seen_up (updated only when a port link is UP) and show 'Last Seen Up' (or 'Never') on the Switch Ports page",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "migrate-switch-port-last-seen-up-up.sh",
+    "down": "migrate-switch-port-last-seen-up-down.sh",
+    "verify_up": [
+      {"type": "column", "table": "switch_ports", "column": "last_seen_up"}
+    ],
+    "verify_down": [
+      {"type": "column_absent", "table": "switch_ports", "column": "last_seen_up"}
+    ]
+  },
+  "post_update": {
+    "description": "Restart the web container so the updated Switch Ports handler and template take effect.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Restart the web container after rolling back.",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "notes": "Adds switch_ports.last_seen_up and backfills currently UP ports from last_discovered; ports not yet observed UP display 'Never'."
+}

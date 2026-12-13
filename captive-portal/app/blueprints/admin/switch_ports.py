@@ -533,12 +533,20 @@ def refresh_switch_ports() -> dict:
                 text("""
                     INSERT INTO switch_ports
                         (switch_host, port_name, port_description, port_role,
-                         link_status, last_discovered, last_updated)
-                    VALUES (:host, :name, :desc, :role, :link, NOW(), NOW())
+                         link_status, last_discovered, last_seen_up, last_updated)
+                    VALUES (
+                        :host, :name, :desc, :role, :link, NOW(),
+                        CASE WHEN UPPER(:link) = 'UP' THEN NOW() ELSE NULL END,
+                        NOW()
+                    )
                     ON CONFLICT (switch_host, port_name) DO UPDATE SET
                         port_description = EXCLUDED.port_description,
                         link_status      = EXCLUDED.link_status,
                         last_discovered  = EXCLUDED.last_discovered,
+                        last_seen_up = CASE
+                            WHEN UPPER(EXCLUDED.link_status) = 'UP' THEN NOW()
+                            ELSE switch_ports.last_seen_up
+                        END,
                         last_updated = CASE
                             WHEN switch_ports.port_role <> EXCLUDED.port_role
                             THEN EXCLUDED.last_updated
@@ -616,7 +624,11 @@ def refresh_switch_link_statuses(min_age_sec: int = 0) -> dict:
                         text("""
                             UPDATE switch_ports
                             SET link_status = :link,
-                                last_discovered = NOW()
+                                last_discovered = NOW(),
+                                last_seen_up = CASE
+                                    WHEN UPPER(:link) = 'UP' THEN NOW()
+                                    ELSE last_seen_up
+                                END
                             WHERE switch_host = :host AND port_name = :name
                         """),
                         {'host': host, 'name': short_name, 'link': status},
@@ -1053,7 +1065,7 @@ def list_switch_ports():
     for host in switch_hosts:
         rows = db.session.execute(
             text("""
-                SELECT port_name, port_description, port_role, link_status, last_discovered, notes
+                SELECT port_name, port_description, port_role, link_status, last_discovered, notes, last_seen_up
                 FROM switch_ports
                 WHERE switch_host = :host
                 ORDER BY
@@ -1072,6 +1084,7 @@ def list_switch_ports():
                 'link_status':      r[3] or 'unknown',
                 'last_discovered':  r[4],
                 'notes':            r[5] or '',
+                'last_seen_up':     r[6],
             }
             for r in rows
         ]
@@ -1120,7 +1133,7 @@ def refresh_links():
     for host in get_switch_hosts():
         rows = db.session.execute(
             text("""
-                SELECT port_name, link_status, last_discovered
+                SELECT port_name, link_status, last_seen_up
                 FROM switch_ports
                 WHERE switch_host = :host
             """),
@@ -1129,7 +1142,7 @@ def refresh_links():
         ports_by_host[host] = {
             r[0]: {
                 'link_status': r[1] or 'unknown',
-                'last_discovered': r[2].strftime('%d %b %H:%M') if r[2] else '—',
+                'last_seen_up': r[2].strftime('%d %b %H:%M') if r[2] else 'Never',
             }
             for r in rows
         }

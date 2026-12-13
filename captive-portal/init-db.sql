@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS switch_ports (
     port_role        VARCHAR(20)  NOT NULL DEFAULT 'unknown',
     link_status      VARCHAR(32)  NOT NULL DEFAULT 'unknown',
     last_discovered  TIMESTAMP,
+    last_seen_up     TIMESTAMP,
     last_updated     TIMESTAMP,
     notes            VARCHAR(200) NOT NULL DEFAULT '',
     UNIQUE (switch_host, port_name)

@@ -113,6 +113,14 @@ def create_app():
                 "ALTER TABLE devices ADD COLUMN IF NOT EXISTS expiry_date DATE"
             ))
             db.session.execute(text(
+                "ALTER TABLE switch_ports ADD COLUMN IF NOT EXISTS last_seen_up TIMESTAMP"
+            ))
+            db.session.execute(text(
+                "UPDATE switch_ports "
+                "SET last_seen_up = COALESCE(last_discovered, NOW()) "
+                "WHERE UPPER(link_status) = 'UP' AND last_seen_up IS NULL"
+            ))
+            db.session.execute(text(
                 "CREATE TABLE IF NOT EXISTS user_vlan_expiries ("
                 "id SERIAL PRIMARY KEY, "
                 "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
