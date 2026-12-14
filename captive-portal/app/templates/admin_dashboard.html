@@ -135,12 +135,18 @@
         .action-stack {
             flex-direction: column;
             align-items: stretch;
+            min-width: 0;
         }
         .action-stack .action-btn,
         .action-stack a.action-btn,
         .action-stack button.action-btn,
         .action-stack span.action-btn {
             width: 100%;
+            min-width: 0;
+        }
+    }
+    @media (max-width: 768px) {
+        .table-responsive table {
             min-width: 0;
         }
     }
