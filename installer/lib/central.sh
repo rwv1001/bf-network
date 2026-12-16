@@ -98,6 +98,11 @@ REMOTE_EOF
             "2" \
             "central_gunicorn_workers"
 
+        prompt_default CENTRAL_GRAPH_FROM_EMAIL \
+            "Graph from email for bf-central site-monitoring alerts" \
+            "${GRAPH_FROM_EMAIL:-}" \
+            "central_graph_from_email"
+
         {
             write_env_line DB_PASSWORD "$CENTRAL_DB_PASSWORD"
             write_env_line ADMIN_KEY "$ADMIN_KEY"
@@ -105,6 +110,13 @@ REMOTE_EOF
             write_env_line CENTRAL_DOMAIN "$CENTRAL_DOMAIN_CLEAN"
             # Lets central back itself up; empty = central self-backup off.
             write_env_line BACKUP_PUBLIC_KEY "${BACKUP_PUBLIC_KEY:-}"
+            # Periodic site health monitoring & Microsoft Graph email alerts
+            write_env_line SITE_MONITOR_ENABLED "true"
+            write_env_line GRAPH_TENANT_ID "${GRAPH_TENANT_ID:-}"
+            write_env_line GRAPH_CLIENT_ID "${GRAPH_CLIENT_ID:-}"
+            write_env_line GRAPH_CLIENT_SECRET "${GRAPH_CLIENT_SECRET:-}"
+            write_env_line GRAPH_FROM_EMAIL "${CENTRAL_GRAPH_FROM_EMAIL:-}"
+            write_env_line ADMIN_EMAIL "${ADMIN_EMAIL:-}"
         } > "$central_env_tmp"
     fi
 
