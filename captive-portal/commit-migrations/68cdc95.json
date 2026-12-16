@@ -1,0 +1,27 @@
+{
+  "description": "Increase watchdog syslog staleness threshold from 10 minutes to 4 hours (configurable via WATCHDOG_SYSLOG_STALE_SEC)",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": null,
+    "down": null,
+    "verify_up": [],
+    "verify_down": []
+  },
+  "post_update": {
+    "description": "Rebuild and recreate the watchdog container",
+    "notes": "watchdog.py is baked into the watchdog Docker image and docker-compose.yml updates WATCHDOG_SYSLOG_STALE_SEC.",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild and recreate the watchdog container after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog"
+    ]
+  },
+  "notes": "Defaults to 14400 seconds (4 hours). Optionally override WATCHDOG_SYSLOG_STALE_SEC in .env."
+}

@@ -138,7 +138,7 @@ def load_config() -> dict:
 
         # Syslog staleness check — alert if remote-syslog.log hasn't grown for this many seconds
         'syslog_log_path':    _cfg(env, 'WATCHDOG_SYSLOG_LOG_PATH', '/logs/remote-syslog.log'),
-        'syslog_stale_sec':   int(_cfg(env, 'WATCHDOG_SYSLOG_STALE_SEC', '600')),
+        'syslog_stale_sec':   int(_cfg(env, 'WATCHDOG_SYSLOG_STALE_SEC', '14400')),
 
         # HP5130 switch hardware health (optional — leave WATCHDOG_SWITCH_HOSTS blank to disable)
         'switch_hosts':          _cfg(env, 'WATCHDOG_SWITCH_HOSTS',

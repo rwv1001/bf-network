@@ -74,7 +74,7 @@ Add any of the following to `.env` to override defaults:
 | `WATCHDOG_SITE_NAME` | derived from `PORTAL_URL` | Label used in email subjects |
 | `WATCHDOG_CENTRAL_FAIL_THRESHOLD` | `3` | Consecutive bf-central failures before alerting |
 | `WATCHDOG_CENTRAL_TIMEOUT_SEC` | `10` | HTTP timeout for the bf-central check |
-| `WATCHDOG_SYSLOG_STALE_SEC` | `600` | Seconds without new syslog lines before alerting (fixed at 600 in `docker-compose.yml`) |
+| `WATCHDOG_SYSLOG_STALE_SEC` | `14400` | Seconds without new syslog lines before alerting (default 4 hours; overridable in `.env`) |
 | `SWITCH_RPS_HOSTS` | empty | Space-separated switch IPs that have a redundant power supply fitted; passed to the watchdog as `WATCHDOG_SWITCH_RPS_HOSTS` |
 
 The switch checks use `SWITCH_HOSTS`, `SWITCH_USER` and `SWITCH_KEY_PATH` from
