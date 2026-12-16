@@ -31,7 +31,7 @@ from models import (
     Admin, CentralOutboundEvent, Device, DeviceOwnership, IPLease,
     RegistrationRequest, UnregisteredLease, User, VlanMapping,
 )
-from security import init_security
+from security import init_security, limiter
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 log_level_name = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -251,6 +251,7 @@ def create_app():
     # ── Central inbound push endpoint ─────────────────────────────────────────
     @app.route('/api/v1/push', methods=['POST'])
     @csrf.exempt
+    @limiter.exempt
     def central_inbound_push():
         push_secret = os.getenv('CENTRAL_PUSH_SECRET', '').strip()
         if not push_secret:
@@ -276,6 +277,7 @@ def create_app():
 
     # ── Health endpoint ───────────────────────────────────────────────────────
     @app.route('/health')
+    @limiter.exempt
     def health():
         db_ok = True
         db_error = None
