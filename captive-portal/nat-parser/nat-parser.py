@@ -763,7 +763,7 @@ class NATParser:
                 "-o", "ConnectTimeout=10",
                 f"root@{host}", "pgrep -f nat_logger.sh",
             ], capture_output=True, timeout=10)
-            if result.returncode == 0:
+            if result.returncode == 0 and bool(result.stdout.strip()):
                 pids = result.stdout.decode().strip().split('\n')
                 logger.info("NAT logger running on %s (PIDs: %s)", name, ", ".join(pids))
             else:
@@ -802,11 +802,12 @@ class NATParser:
                 f"USER_VLAN_MIN='{USER_VLAN_MIN}' "
                 f"USER_VLAN_MAX='{USER_VLAN_MAX}'"
             )
+            # OPNsense root uses opnsense-shell/csh, which rejects VAR=val cmd syntax.
             result = subprocess.run([
                 "ssh", "-i", ROUTER_SSH_KEY,
                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
                 f"root@{host}",
-                f"{env_prefix} sh /tmp/opnsense-nat-logger-install.sh",
+                f"env {env_prefix} /bin/sh /tmp/opnsense-nat-logger-install.sh",
             ], capture_output=True, timeout=60)
             if result.returncode == 0:
                 logger.info("Successfully reinstalled NAT logger on %s", name)

@@ -1,0 +1,27 @@
+{
+  "description": "Fix OPNsense NAT logger SSH install command, pfctl state parser, and syslog tag format",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": null,
+    "down": null,
+    "verify_up": [],
+    "verify_down": []
+  },
+  "post_update": {
+    "description": "Rebuild the nat-parser container",
+    "notes": "nat-parser.py is baked into the nat-parser Docker image, so the container must be rebuilt after updating.",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild the nat-parser container after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser"
+    ]
+  },
+  "notes": "Ensure your OPNsense router's NAT Logger Type is set to 'OPNsense' under Admin -> ISP Routers."
+}

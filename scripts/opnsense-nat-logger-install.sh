@@ -28,59 +28,90 @@ logger -t "$SYSLOG_TAG" "NAT Logger starting - logging to $REMOTE_SYSLOG"
 
 send_log() {
     msg="$1"
+    # Include SYSLOG_TAG in the message body so syslog-ng's "$ISODATE $HOST $MSG"
+    # template preserves "NAT-Logger" for nat-parser.
     # FreeBSD logger: -h = remote host. Fall back to UDP 514.
-    if logger -t "$SYSLOG_TAG" -h "$REMOTE_SYSLOG" "$msg" 2>/dev/null; then
+    if logger -t "$SYSLOG_TAG" -h "$REMOTE_SYSLOG" "${SYSLOG_TAG}: ${msg}" 2>/dev/null; then
         return 0
     fi
-    printf '<14>%s %s: %s\n' "$(date '+%b %e %H:%M:%S')" "$SYSLOG_TAG" "$msg" \
+    printf '<14>%s %s: %s: %s\n' "$(date '+%b %e %H:%M:%S')" "$SYSLOG_TAG" "$SYSLOG_TAG" "$msg" \
         | nc -u -w1 "$REMOTE_SYSLOG" 514 2>/dev/null || true
 }
 
 send_log "NAT Logger starting"
 
-ip_in_range() {
-    awk -v ip="$1" -v min="$2" -v max="$3" '
+# FreeBSD/OPNsense pfctl -s state outbound NAT lines look like:
+#   all tcp 192.168.68.102:46624 (10.7.11.7:49535) -> 52.98.145.98:443  ESTABLISHED:ESTABLISHED
+# (WAN addr:port first, local client addr:port in parentheses.)
+# Also handles reversed parens and non-NAT "local:port -> dst:port" lines.
+parse_and_log() {
+    pfctl -s state 2>/dev/null | awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
         function ip2i(a, p) {
-            split(a, p, ".")
+            if (split(a, p, ".") != 4) return -1
             return ((p[1]*256 + p[2])*256 + p[3])*256 + p[4]
         }
-        BEGIN { exit !(ip2i(ip) >= ip2i(min) && ip2i(ip) <= ip2i(max)) }
-    ' </dev/null
-}
-
-# pfctl -s state lines look like:
-#   igc0 tcp 10.7.11.6:53122 -> 142.251.154.119:443  ESTABLISHED:ESTABLISHED
-# NAT form (parens = translated addr):
-#   igc0 tcp 10.7.11.6:53122 (203.0.113.10:41815) -> 8.8.8.8:443  ESTABLISHED:ESTABLISHED
-parse_and_log() {
-    pfctl -s state 2>/dev/null | awk '
-        /tcp|udp/ {
-            proto = ""
-            src = ""; sport = ""; dst = ""; dport = ""
+        function in_range(ip, n) {
+            n = ip2i(ip)
+            return (n >= min_i && n <= max_i)
+        }
+        BEGIN {
+            min_i = ip2i(min)
+            max_i = ip2i(max)
+        }
+        {
+            proto_ok = 0
+            arrow = 0
             for (i = 1; i <= NF; i++) {
-                if ($i == "tcp" || $i == "udp") proto = $i
-                if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ && src == "") {
-                    split($i, a, ":"); src = a[1]; sport = a[2]
-                    continue
+                if ($i == "tcp" || $i == "udp") proto_ok = 1
+                if ($i == "->") { arrow = i; break }
+            }
+            if (!proto_ok || arrow < 3 || arrow >= NF) next
+
+            dst_tok = $(arrow + 1)
+            if (dst_tok !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) next
+            split(dst_tok, d, ":")
+            dst = d[1]; dport = d[2]
+
+            src = ""; sport = ""; wan_port = ""
+            prev = $(arrow - 1)
+            if (prev ~ /^\([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+\)$/) {
+                gsub(/^\(|\)$/, "", prev)
+                split(prev, p, ":")
+                p_ip = p[1]; p_port = p[2]
+                bare = (arrow >= 4) ? $(arrow - 2) : ""
+                if (bare ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) {
+                    split(bare, b, ":")
+                    b_ip = b[1]; b_port = b[2]
+                    if (in_range(p_ip)) {
+                        src = p_ip; sport = p_port; wan_port = b_port
+                    } else if (in_range(b_ip)) {
+                        src = b_ip; sport = b_port; wan_port = p_port
+                    }
+                } else if (in_range(p_ip)) {
+                    src = p_ip; sport = p_port
                 }
-                if ($i == "->" && (i+1) <= NF && $(i+1) ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+/) {
-                    split($(i+1), b, ":"); dst = b[1]; dport = b[2]
+            } else if (prev ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) {
+                split(prev, b, ":")
+                if (in_range(b[1])) {
+                    src = b[1]; sport = b[2]
                 }
             }
+
             if (src != "" && sport != "" && dst != "" && dport != "")
-                print src, sport, dst, dport
+                print src, sport, dst, dport, (wan_port != "" ? wan_port : "-")
         }
-    ' | while read -r src_ip sport dst_ip dport; do
+    ' | while read -r src_ip sport dst_ip dport wan_port; do
         [ -n "$src_ip" ] || continue
-        if ! ip_in_range "$src_ip" "$USER_VLAN_MIN" "$USER_VLAN_MAX"; then
-            continue
-        fi
         conn_id="${src_ip}:${sport}:${dst_ip}:${dport}"
         if grep -q "^${conn_id}$" "$STATE_FILE" 2>/dev/null; then
             continue
         fi
         echo "$conn_id" >> "$STATE_FILE"
-        send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
+        if [ -n "$wan_port" ] && [ "$wan_port" != "-" ]; then
+            send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport} wan_src_port=${wan_port}"
+        else
+            send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
+        fi
     done
 
     if [ -f "$STATE_FILE" ]; then
