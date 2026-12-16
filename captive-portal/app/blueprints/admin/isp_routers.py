@@ -549,10 +549,13 @@ def admin_isp_routers():
             for host in get_switch_hosts():
                 host_cmds.setdefault(host, []).append(_build_isp_router_switch_config(router, host))
 
+            active_hosts = set(get_switch_hosts())
             isl_rows = db.session.execute(text(
                 "SELECT switch_host, port_name FROM switch_ports WHERE port_role = 'inter_switch'"
             )).fetchall()
             for isl_host, isl_port in isl_rows:
+                if isl_host not in active_hosts:
+                    continue
                 host_cmds.setdefault(isl_host, []).append(
                     _build_isl_trunk_add_vlan(expand_switch_iface_name(isl_port), router.vlan_id)
                 )
@@ -688,10 +691,13 @@ def admin_isp_routers():
                     host_cmds.setdefault(new_host, []).append(_build_reset_port_config(new_port))
                 host_cmds.setdefault(new_host, []).append(_build_isp_router_port_config(new_port, router))
 
+            active_hosts = set(get_switch_hosts())
             isl_rows = db.session.execute(text(
                 "SELECT switch_host, port_name FROM switch_ports WHERE port_role = 'inter_switch'"
             )).fetchall()
             for isl_host, isl_port in isl_rows:
+                if isl_host not in active_hosts:
+                    continue
                 expanded = expand_switch_iface_name(isl_port)
                 if vlan_changed:
                     host_cmds.setdefault(isl_host, []).append(_build_isl_trunk_remove_vlan(expanded, old_vlan_id))
@@ -734,10 +740,13 @@ def admin_isp_routers():
             for host in get_switch_hosts():
                 host_cmds.setdefault(host, []).append(_build_remove_isp_router_full(router))
 
+            active_hosts = set(get_switch_hosts())
             isl_rows = db.session.execute(text(
                 "SELECT switch_host, port_name FROM switch_ports WHERE port_role = 'inter_switch'"
             )).fetchall()
             for isl_host, isl_port in isl_rows:
+                if isl_host not in active_hosts:
+                    continue
                 host_cmds.setdefault(isl_host, []).append(
                     _build_isl_trunk_remove_vlan(expand_switch_iface_name(isl_port), vlan_to_remove)
                 )
