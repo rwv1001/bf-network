@@ -12,6 +12,7 @@ Shared helpers live in core/:
   core/vlan_utils.py
 """
 
+from datetime import timedelta
 import hmac as _hmac
 import json
 import logging
@@ -83,6 +84,12 @@ def create_app():
     app.config['SESSION_COOKIE_SECURE'] = True   # Set to True in production (HTTPS)
     app.config['SESSION_COOKIE_HTTPONLY'] = True
     app.config['PERMANENT_SESSION_LIFETIME'] = 3600 * 8
+
+    # Flask-Login "Personal device" remember cookie (30 days; cleared on logout)
+    app.config['REMEMBER_COOKIE_DURATION'] = timedelta(days=30)
+    app.config['REMEMBER_COOKIE_SECURE'] = True
+    app.config['REMEMBER_COOKIE_HTTPONLY'] = True
+    app.config['REMEMBER_COOKIE_SAMESITE'] = 'Lax'
 
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 

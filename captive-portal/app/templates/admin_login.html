@@ -19,7 +19,80 @@
         <label for="password">Password</label>
         <input type="password" id="password" name="password" required>
     </div>
-    
+
+    <div class="form-group">
+        <label>Device Type</label>
+        <div class="device-choice-group">
+            <label class="device-choice">
+                <input type="radio" name="device_type" value="public" {% if device_type != 'personal' %}checked{% endif %}>
+                <span class="device-choice-card">
+                    <strong>Public / Shared Device</strong>
+                    <small>Sign out when browser closes</small>
+                </span>
+            </label>
+            <label class="device-choice">
+                <input type="radio" name="device_type" value="personal" {% if device_type == 'personal' %}checked{% endif %}>
+                <span class="device-choice-card">
+                    <strong>Personal Device</strong>
+                    <small>Stay signed in for 30 days</small>
+                </span>
+            </label>
+        </div>
+    </div>
+
+    <style>
+        .device-choice-group {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-top: 6px;
+        }
+        .device-choice {
+            margin: 0;
+            cursor: pointer;
+            position: relative;
+        }
+        .device-choice input[type="radio"] {
+            position: absolute;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .device-choice-card {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 12px;
+            border: 2px solid #e0e0e0;
+            border-radius: 6px;
+            background: #fafafa;
+            color: #333;
+            transition: border-color 0.2s, background-color 0.2s, box-shadow 0.2s;
+        }
+        .device-choice-card strong {
+            font-size: 14px;
+            color: #1a2b1a;
+        }
+        .device-choice-card small {
+            font-size: 12px;
+            color: #666;
+            font-weight: normal;
+        }
+        .device-choice input[type="radio"]:checked + .device-choice-card {
+            border-color: #263326;
+            background: #eef4ee;
+            box-shadow: 0 0 0 1px #263326;
+        }
+        .device-choice input[type="radio"]:focus-visible + .device-choice-card {
+            outline: 2px solid #263326;
+            outline-offset: 2px;
+        }
+        @media (max-width: 480px) {
+            .device-choice-group {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+
     <button type="submit" class="btn">Login</button>
 </form>
 

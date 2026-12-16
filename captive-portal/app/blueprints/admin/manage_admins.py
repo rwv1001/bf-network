@@ -103,11 +103,15 @@ def login():
     if current_user and current_user.is_authenticated:
         return redirect(next_url or url_for('admin.dashboard.index'))
 
+    device_type = 'public'
+
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '').strip()
+        device_type = 'personal' if request.form.get('device_type') == 'personal' else 'public'
+        remember_device = (device_type == 'personal')
 
-        logger.info(f"[LOGIN] Attempt for username: {username}")
+        logger.info(f"[LOGIN] Attempt for username: {username} (device_type={device_type})")
 
         admin = Admin.query.filter_by(username=username).first()
 
@@ -121,6 +125,7 @@ def login():
             if admin.mfa_enabled and admin.mfa_secret:
                 logger.info("[LOGIN] → Taking MFA path")
                 session['mfa_admin_id'] = admin.id
+                session['mfa_remember'] = remember_device
                 if next_url:
                     session['post_login_next'] = next_url
                 else:
@@ -133,17 +138,19 @@ def login():
             # Normal login (no MFA)
             logger.info("[LOGIN] → Normal login (no MFA)")
             session.pop('post_login_next', None)
+            session.pop('mfa_remember', None)
             admin.last_login = datetime.utcnow()
             db.session.commit()
-            login_user(make_admin_user(admin))
+            session.permanent = remember_device
+            login_user(make_admin_user(admin), remember=remember_device)
             return redirect(next_url or url_for('admin.dashboard.index'))
 
         else:
             logger.info("[LOGIN] Password incorrect or admin not found")
             flash('Invalid credentials', 'error')
-            return render_template('admin_login.html', next_url=next_url)
+            return render_template('admin_login.html', next_url=next_url, device_type=device_type)
 
-    return render_template('admin_login.html', next_url=next_url)
+    return render_template('admin_login.html', next_url=next_url, device_type=device_type)
 
 
 @manage_admins_bp.route('/logout')
@@ -410,6 +417,7 @@ def mfa_verify():
 
     if not admin or not admin.mfa_enabled or not admin.mfa_secret:
         session.pop('mfa_admin_id', None)
+        session.pop('mfa_remember', None)
         flash('MFA not configured for this account.', 'error')
         return redirect(url_for('admin.manage_admins.login'))
 
@@ -422,11 +430,13 @@ def mfa_verify():
         totp = pyotp.TOTP(admin.mfa_secret)
         if totp.verify(code, valid_window=1):
             session.pop('mfa_admin_id', None)
+            remember_device = bool(session.pop('mfa_remember', False))
             next_url = _get_safe_next_url(session.pop('post_login_next', None))
             admin.last_login = datetime.utcnow()
             db.session.commit()
-            login_user(make_admin_user(admin))
-            logger.info("Admin '%s' logged in with MFA", admin.username)
+            session.permanent = remember_device
+            login_user(make_admin_user(admin), remember=remember_device)
+            logger.info("Admin '%s' logged in with MFA (remember=%s)", admin.username, remember_device)
             return redirect(next_url or url_for('admin.dashboard.index'))
         else:
             flash('Invalid verification code. Please try again.', 'error')
