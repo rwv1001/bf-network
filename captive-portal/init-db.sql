@@ -228,8 +228,10 @@ CREATE TABLE IF NOT EXISTS nat_sessions (
     dst_port INTEGER NOT NULL,
     session_start TIMESTAMP NOT NULL,
     session_end TIMESTAMP NOT NULL,
-    -- Actual cumulative conntrack packet counters when available; NULL otherwise.
+    -- Actual cumulative conntrack packet/byte counters when available; NULL otherwise.
     packet_count INTEGER,
+    bytes_sent BIGINT,
+    bytes_received BIGINT,
     event_count INTEGER NOT NULL DEFAULT 0,
     wan_src_port INTEGER CHECK (wan_src_port BETWEEN 1 AND 65535),
     start_event_seen BOOLEAN NOT NULL DEFAULT FALSE,
@@ -241,10 +243,16 @@ CREATE TABLE IF NOT EXISTS nat_sessions (
     CONSTRAINT unique_nat_session UNIQUE (src_ip, src_port, dst_ip, dst_port, session_start)
 );
 
+ALTER TABLE nat_sessions ADD COLUMN IF NOT EXISTS bytes_sent BIGINT;
+ALTER TABLE nat_sessions ADD COLUMN IF NOT EXISTS bytes_received BIGINT;
+
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_src ON nat_sessions(src_ip, src_port, session_end DESC);
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_active ON nat_sessions(src_ip, src_port, session_end);
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_time ON nat_sessions(session_start DESC, session_end DESC);
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_dst ON nat_sessions(dst_ip, dst_port);
+CREATE INDEX IF NOT EXISTS idx_nat_sessions_metered_start
+    ON nat_sessions(session_start DESC)
+    WHERE bytes_sent IS NOT NULL OR bytes_received IS NOT NULL;
 
 -- Generic updated_at trigger function (used by dns_resolutions and others)
 CREATE OR REPLACE FUNCTION update_updated_at_column()

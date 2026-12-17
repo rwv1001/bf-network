@@ -1374,3 +1374,127 @@ def notify_vlan_admins_subnet_decrease(alert):
         if send_email(recipient['email'], subject, html_body, text_body):
             sent += 1
     return sent
+
+
+def _get_traffic_admin_recipients():
+    """Return list of {'email', 'username'} for admins with can_view_traffic=True."""
+    from models import Admin
+
+    admins = Admin.query.filter(
+        Admin.can_view_traffic == True,
+        Admin.email != None,
+        Admin.email != '',
+    ).all()
+
+    if not admins:
+        fallback = (ADMIN_EMAIL or os.getenv('ADMIN_EMAIL', '')).strip()
+        if not fallback:
+            logger.warning("No admins with view_traffic permission and email configured; skipping data usage alert")
+            return []
+        return [{'email': fallback, 'username': 'Admin'}]
+
+    seen = set()
+    recipients = []
+    for admin in admins:
+        addr = (admin.email or '').strip()
+        if addr and addr.lower() not in seen:
+            seen.add(addr.lower())
+            recipients.append({'email': addr, 'username': admin.username})
+    return recipients
+
+
+def notify_traffic_admins_data_usage_threshold(alert):
+    """Email traffic admins when rolling 30-day data usage exceeds the configured GB threshold."""
+    recipients = _get_traffic_admin_recipients()
+    if not recipients:
+        return 0
+
+    portal_name = os.getenv('PORTAL_NAME', 'Blackfriars Network Portal')
+    total_gb = alert['total_gb']
+    upload_str = alert['upload_str']
+    download_str = alert['download_str']
+    total_str = alert['total_str']
+    threshold_gb = alert['threshold_gb']
+    pct = (total_gb / threshold_gb * 100.0) if threshold_gb > 0 else 0.0
+    top_users = alert.get('top_users') or []
+    portal_url = (os.getenv('PORTAL_URL') or '').rstrip('/')
+    usage_link = f"{portal_url}/admin/data-usage" if portal_url else "/admin/data-usage"
+
+    subject = (
+        f"Data Usage Alert: 30-Day Usage Reached {total_str} "
+        f"(Threshold: {threshold_gb:g} GB)"
+    )
+
+    top_rows_html = ''
+    top_rows_text = ''
+    if top_users:
+        rows_h = []
+        rows_t = []
+        for idx, u in enumerate(top_users[:5], 1):
+            rows_h.append(
+                f"<tr><td style='padding:6px 8px;border-bottom:1px solid #e5e7eb;'>{idx}</td>"
+                f"<td style='padding:6px 8px;border-bottom:1px solid #e5e7eb;'>{u['name']} ({u['email']})</td>"
+                f"<td style='padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right;'>{u['download_str']}</td>"
+                f"<td style='padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right;'>{u['upload_str']}</td>"
+                f"<td style='padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right;'><strong>{u['total_str']}</strong></td></tr>"
+            )
+            rows_t.append(
+                f"  {idx}. {u['name']} ({u['email']}): {u['total_str']} "
+                f"(Down: {u['download_str']}, Up: {u['upload_str']})"
+            )
+        top_rows_html = (
+            "<h3 style='margin-top:20px;font-size:15px;'>Highest Users (Last 30 Days)</h3>"
+            "<table style='width:100%;border-collapse:collapse;font-size:13px;'>"
+            "<thead><tr style='background:#eef2f7;'>"
+            "<th style='padding:6px 8px;text-align:left;'>#</th>"
+            "<th style='padding:6px 8px;text-align:left;'>User</th>"
+            "<th style='padding:6px 8px;text-align:right;'>Download</th>"
+            "<th style='padding:6px 8px;text-align:right;'>Upload</th>"
+            "<th style='padding:6px 8px;text-align:right;'>Total</th>"
+            "</tr></thead><tbody>" + ''.join(rows_h) + "</tbody></table>"
+        )
+        top_rows_text = "\nHighest Users (Last 30 Days):\n" + "\n".join(rows_t) + "\n"
+
+    sent = 0
+    for recipient in recipients:
+        username = recipient['username']
+        html_body = f"""
+        <html><body style="font-family: Arial, sans-serif; color: #333; max-width: 640px; margin: 0 auto;">
+            <div style="background: #b91c1c; color: white; padding: 24px 28px; border-radius: 8px 8px 0 0;">
+                <h1 style="margin: 0; font-size: 20px;">Monthly Data Usage Threshold Exceeded</h1>
+            </div>
+            <div style="background: #f9f9f9; padding: 28px; border: 1px solid #dde2e8; border-top: none; border-radius: 0 0 8px 8px;">
+                <p>Hi <strong>{username}</strong>,</p>
+                <p>Network data usage over the past <strong>30 days</strong> has exceeded the configured threshold of
+                   <strong>{threshold_gb:g} GB</strong> ({pct:.1f}% of threshold).</p>
+                <ul>
+                    <li><strong>Total Usage (30 days):</strong> {total_str}</li>
+                    <li><strong>Download:</strong> {download_str}</li>
+                    <li><strong>Upload:</strong> {upload_str}</li>
+                </ul>
+                {top_rows_html}
+                <p style="margin-top:20px;">
+                    <a href="{usage_link}" style="display:inline-block;background:#667eea;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">View Data Usage Report</a>
+                </p>
+                <p style="font-size: 12px; color: #888; margin-top: 24px;">
+                    Automated data usage alert from {portal_name}.
+                </p>
+            </div>
+        </body></html>
+        """
+
+        text_body = (
+            f"Hi {username},\n\n"
+            f"Network data usage over the past 30 days has exceeded the configured threshold "
+            f"of {threshold_gb:g} GB ({pct:.1f}% of threshold).\n\n"
+            f"  Total Usage (30 days): {total_str}\n"
+            f"  Download:              {download_str}\n"
+            f"  Upload:                {upload_str}\n"
+            f"{top_rows_text}\n"
+            f"View report: {usage_link}\n\n"
+            f"---\nAutomated data usage alert from {portal_name}\n"
+        )
+
+        if send_email(recipient['email'], subject, html_body, text_body):
+            sent += 1
+    return sent

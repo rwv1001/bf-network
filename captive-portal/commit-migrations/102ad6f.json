@@ -1,0 +1,34 @@
+{
+  "description": "Adds upload/download byte tracking (nat_sessions.bytes_sent, bytes_received), Admin Data Usage page with monthly threshold alerts, and rebuilds nat-parser.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "commit-migrations/102ad6f-up.sh",
+    "down": "commit-migrations/102ad6f-down.sh",
+    "verify_up": [
+      {"type": "column", "table": "nat_sessions", "column": "bytes_sent"},
+      {"type": "column", "table": "nat_sessions", "column": "bytes_received"}
+    ],
+    "verify_down": [
+      {"type": "column_absent", "table": "nat_sessions", "column": "bytes_sent"},
+      {"type": "column_absent", "table": "nat_sessions", "column": "bytes_received"}
+    ]
+  },
+  "post_update": {
+    "description": "Rebuild nat-parser and restart web to pick up byte-counter parsing and the Data Usage admin page",
+    "notes": "Re-run the NAT logger install script on UDM/OPNsense/OpenWRT routers (or wait for nat-parser reinstall) so routers emit bytes_sent/bytes_recv counters.",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild nat-parser and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  }
+}

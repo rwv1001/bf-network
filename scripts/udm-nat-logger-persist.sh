@@ -31,6 +31,10 @@ USER_VLAN_MAX="__USER_VLAN_MAX__"
 logger -t "$SYSLOG_TAG" "NAT Logger starting - logging to $REMOTE_SYSLOG"
 logger -t "$SYSLOG_TAG" -n "$REMOTE_SYSLOG" "NAT Logger starting"
 
+# Ensure kernel conntrack byte/packet accounting is enabled so upload/download
+# byte counters are emitted on UPDATE/DESTROY events.
+sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
+
 # conntrack may not have the translated reply tuple on the first NEW event;
 # such events are skipped rather than manufacturing a WAN port. UPDATE and
 # DESTROY can provide it. Counters (when available) are cumulative per tuple.
@@ -56,9 +60,9 @@ function within_user_vlan(ip, num) {
     for (i=1;i<=NF;i++) if ($i=="tcp" || $i=="udp") proto_ok=1
     if (!proto_ok) next
 
-    ns=nd=nsp=ndp=np=0
+    ns=nd=nsp=ndp=np=nb=0
     os=od=osp=odp=rs=rd=rsp=rdp=""
-    po=pr=""
+    po=pr=bo=br=""
     for (i=1;i<=NF;i++) {
         split($i,kv,"=")
         if (kv[1]=="src") { ns++; if (ns==1) os=kv[2]; else if (ns==2) rs=kv[2] }
@@ -66,6 +70,7 @@ function within_user_vlan(ip, num) {
         if (kv[1]=="sport") { nsp++; if (nsp==1) osp=kv[2]; else if (nsp==2) rsp=kv[2] }
         if (kv[1]=="dport") { ndp++; if (ndp==1) odp=kv[2]; else if (ndp==2) rdp=kv[2] }
         if (kv[1]=="packets") { np++; if (np==1) po=kv[2]; else if (np==2) pr=kv[2] }
+        if (kv[1]=="bytes") { nb++; if (nb==1) bo=kv[2]; else if (nb==2) br=kv[2] }
     }
     if (ns<2 || nd<2 || nsp<2 || ndp<2 || !within_user_vlan(os)) next
     # SNAT has a changed reply destination, while reply source is the original destination.
@@ -76,6 +81,8 @@ function within_user_vlan(ip, num) {
         " wan_src_port=" rdp " wan_src_ip=" rd " event=" event
     if (np>=2 && po ~ /^[0-9]+$/ && pr ~ /^[0-9]+$/)
         msg=msg " packets=" sprintf("%.0f",po+pr)
+    if (nb>=2 && bo ~ /^[0-9]+$/ && br ~ /^[0-9]+$/)
+        msg=msg " bytes_sent=" bo " bytes_recv=" br
     print msg
     fflush()
 }' | while IFS= read -r payload; do

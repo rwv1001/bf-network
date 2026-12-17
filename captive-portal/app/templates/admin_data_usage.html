@@ -1,0 +1,383 @@
+{% extends "base.html" %}
+
+{% block title %}Data Usage{% endblock %}
+{% block header %}Data Usage{% endblock %}
+
+{% block extra_styles %}
+.usage-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 14px;
+    margin-bottom: 22px;
+}
+.usage-card {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 16px 18px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+.usage-card .label {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b;
+    margin-bottom: 6px;
+}
+.usage-card .value {
+    font-size: 24px;
+    font-weight: 700;
+    color: #1e293b;
+}
+.usage-card .sub {
+    font-size: 12px;
+    color: #64748b;
+    margin-top: 4px;
+}
+.usage-card.down .value { color: #2563eb; }
+.usage-card.up .value { color: #059669; }
+.usage-card.warn .value { color: #b91c1c; }
+
+.period-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+.period-tab {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid #cbd5e1;
+    text-decoration: none;
+    color: #334155;
+    font-size: 13px;
+    font-weight: 600;
+    background: #fff;
+}
+.period-tab.active {
+    background: #667eea;
+    border-color: #667eea;
+    color: #fff;
+}
+.panel {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 18px 20px;
+    margin-bottom: 22px;
+}
+.panel h2 {
+    margin: 0 0 12px 0;
+    font-size: 17px;
+    color: #1e293b;
+}
+.threshold-bar-bg {
+    width: 100%;
+    height: 12px;
+    background: #e2e8f0;
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 10px 0 6px 0;
+}
+.threshold-bar-fill {
+    height: 100%;
+    background: #2563eb;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+}
+.threshold-bar-fill.over {
+    background: #dc2626;
+}
+.alert-form-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: flex-end;
+    margin-top: 12px;
+}
+.alert-form-grid .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.alert-form-grid label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #334155;
+}
+.alert-form-grid input[type="number"] {
+    padding: 7px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    width: 140px;
+    font-size: 14px;
+}
+.usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+.usage-table th, .usage-table td {
+    padding: 9px 10px;
+    border-bottom: 1px solid #e2e8f0;
+    text-align: left;
+}
+.usage-table th {
+    background: #f8fafc;
+    color: #475569;
+    font-weight: 600;
+}
+.usage-table td.num, .usage-table th.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+.bar-cell {
+    min-width: 120px;
+}
+.mini-bar-bg {
+    width: 100%;
+    height: 8px;
+    background: #e2e8f0;
+    border-radius: 4px;
+    overflow: hidden;
+}
+.mini-bar-fill {
+    height: 100%;
+    background: #667eea;
+}
+.info-note {
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1e40af;
+    border-radius: 6px;
+    padding: 10px 14px;
+    font-size: 13px;
+    margin-bottom: 18px;
+}
+{% endblock %}
+
+{% block content %}
+<div class="period-tabs">
+    <span style="font-size: 13px; color: #64748b; font-weight: 600;">Window:</span>
+    <a href="{{ url_for('admin.traffic.data_usage', days=7) }}" class="period-tab {% if summary.days == 7 %}active{% endif %}">Last 7 Days</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=30) }}" class="period-tab {% if summary.days == 30 %}active{% endif %}">Last 30 Days (Month)</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=90) }}" class="period-tab {% if summary.days == 90 %}active{% endif %}">Last 90 Days</a>
+</div>
+
+{% if summary.total_sessions > 0 and summary.metered_sessions < summary.total_sessions %}
+<div class="info-note">
+    Byte counters are present on <strong>{{ summary.metered_sessions }}</strong> of <strong>{{ summary.total_sessions }}</strong> NAT sessions in this window
+    {% if summary.first_metered_at %}(byte tracking started {{ summary.first_metered_at.strftime('%Y-%m-%d %H:%M UTC') }}){% endif %}.
+    Older sessions recorded before byte accounting was enabled do not have byte totals.
+</div>
+{% elif summary.total_sessions == 0 %}
+<div class="info-note">
+    No NAT sessions recorded in the last {{ summary.days }} days yet. Ensure your ISP router NAT logger (UDM, OPNsense, or OpenWRT/Teltonika) is enabled under ISP Routers.
+</div>
+{% endif %}
+
+<div class="usage-cards">
+    <div class="usage-card down">
+        <div class="label">Download ({{ summary.days }}d)</div>
+        <div class="value">{{ format_bytes(summary.total_download) }}</div>
+        <div class="sub">Internet &rarr; LAN</div>
+    </div>
+    <div class="usage-card up">
+        <div class="label">Upload ({{ summary.days }}d)</div>
+        <div class="value">{{ format_bytes(summary.total_upload) }}</div>
+        <div class="sub">LAN &rarr; Internet</div>
+    </div>
+    <div class="usage-card {% if threshold_pct is not none and threshold_pct >= 100 %}warn{% endif %}">
+        <div class="label">Total Data ({{ summary.days }}d)</div>
+        <div class="value">{{ format_bytes(summary.total_bytes) }}</div>
+        <div class="sub">{{ summary.active_devices }} active device(s) &middot; {{ summary.total_sessions }} sessions</div>
+    </div>
+    <div class="usage-card {% if threshold_pct is not none and threshold_pct >= 100 %}warn{% endif %}">
+        <div class="label">30-Day Threshold</div>
+        <div class="value">
+            {% if alert_cfg.threshold_gb > 0 %}
+                {{ '%.1f'|format(threshold_pct) }}%
+            {% else %}
+                Not set
+            {% endif %}
+        </div>
+        <div class="sub">
+            {% if alert_cfg.threshold_gb > 0 %}
+                {{ format_bytes(monthly_summary.total_bytes) }} / {{ '%g'|format(alert_cfg.threshold_gb) }} GB
+                ({{ 'Alerts ON' if alert_cfg.enabled else 'Alerts OFF' }})
+            {% else %}
+                Configure a GB limit below
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<div class="panel">
+    <h2>Monthly Usage Threshold Alert</h2>
+    <p style="font-size: 13px; color: #475569; margin: 0;">
+        Send an email to all admins with <strong>View Traffic &amp; Data Usage</strong> permission whenever rolling 30-day combined usage (upload + download) exceeds the threshold below.
+    </p>
+    {% if alert_cfg.threshold_gb > 0 %}
+    <div class="threshold-bar-bg">
+        <div class="threshold-bar-fill {% if threshold_pct >= 100 %}over{% endif %}"
+             style="width: {{ [threshold_pct, 100]|min }}%;"></div>
+    </div>
+    <div style="font-size: 12px; color: #64748b;">
+        Rolling 30-day usage: <strong>{{ format_bytes(monthly_summary.total_bytes) }}</strong> of <strong>{{ '%g'|format(alert_cfg.threshold_gb) }} GB</strong>
+        {% if alert_cfg.last_alert_dt %}
+            &middot; Last alert sent: {{ alert_cfg.last_alert_dt.strftime('%Y-%m-%d %H:%M UTC') }}
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('admin.traffic.data_usage', days=summary.days) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="alert-form-grid">
+            <div class="field">
+                <label for="threshold_gb">30-Day Threshold (GB)</label>
+                <input type="number" id="threshold_gb" name="threshold_gb" step="0.1" min="0"
+                       value="{{ '%g'|format(alert_cfg.threshold_gb) if alert_cfg.threshold_gb > 0 else '' }}"
+                       placeholder="e.g. 500">
+            </div>
+            <div class="field">
+                <label for="cooldown_hours">Alert Cooldown (hours)</label>
+                <input type="number" id="cooldown_hours" name="cooldown_hours" step="1" min="1"
+                       value="{{ '%g'|format(alert_cfg.cooldown_hours) }}">
+            </div>
+            <div class="field" style="flex-direction: row; align-items: center; gap: 6px; padding-bottom: 8px;">
+                <input type="checkbox" id="alert_enabled" name="alert_enabled" value="1"
+                       {% if alert_cfg.enabled %}checked{% endif %}>
+                <label for="alert_enabled" style="margin: 0; font-weight: 500;">Enable email alerts</label>
+            </div>
+            {% if alert_cfg.last_alert_dt %}
+            <div class="field" style="flex-direction: row; align-items: center; gap: 6px; padding-bottom: 8px;">
+                <input type="checkbox" id="reset_cooldown" name="reset_cooldown" value="1">
+                <label for="reset_cooldown" style="margin: 0; font-weight: 500;">Reset alert cooldown</label>
+            </div>
+            {% endif %}
+            <div class="field">
+                <button type="submit" class="btn">Save Alert Settings</button>
+            </div>
+        </div>
+    </form>
+</div>
+
+<div class="panel">
+    <h2>Highest Users (Last {{ summary.days }} Days)</h2>
+    {% if summary.top_users %}
+    <div class="table-responsive">
+        <table class="usage-table">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>User</th>
+                    <th>Email</th>
+                    <th class="num">Devices</th>
+                    <th class="num">Download</th>
+                    <th class="num">Upload</th>
+                    <th class="num">Total</th>
+                    <th class="num">Share</th>
+                    <th class="num">Sessions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for u in summary.top_users %}
+                <tr>
+                    <td>{{ loop.index }}</td>
+                    <td><strong>{{ u.name }}</strong></td>
+                    <td>{{ u.email }}</td>
+                    <td class="num">{{ u.device_count }}</td>
+                    <td class="num">{{ format_bytes(u.download_bytes) }}</td>
+                    <td class="num">{{ format_bytes(u.upload_bytes) }}</td>
+                    <td class="num"><strong>{{ format_bytes(u.total_bytes) }}</strong></td>
+                    <td class="num">{{ '%.1f'|format(u.share_pct) }}%</td>
+                    <td class="num">{{ u.sessions }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p style="color: #64748b; font-size: 13px;">No user data available for this period.</p>
+    {% endif %}
+</div>
+
+<div class="panel">
+    <h2>Top Devices (Last {{ summary.days }} Days)</h2>
+    {% if summary.top_devices %}
+    <div class="table-responsive">
+        <table class="usage-table">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>MAC Address</th>
+                    <th>Device Name</th>
+                    <th>Owner</th>
+                    <th>Last IP</th>
+                    <th class="num">Download</th>
+                    <th class="num">Upload</th>
+                    <th class="num">Total</th>
+                    <th class="num">Sessions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for d in summary.top_devices %}
+                <tr>
+                    <td>{{ loop.index }}</td>
+                    <td><code>{{ d.mac_address }}</code></td>
+                    <td>{{ d.device_name }}</td>
+                    <td>{{ d.owner }}</td>
+                    <td>{{ d.last_ip }}</td>
+                    <td class="num">{{ format_bytes(d.download_bytes) }}</td>
+                    <td class="num">{{ format_bytes(d.upload_bytes) }}</td>
+                    <td class="num"><strong>{{ format_bytes(d.total_bytes) }}</strong></td>
+                    <td class="num">{{ d.sessions }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p style="color: #64748b; font-size: 13px;">No device data available for this period.</p>
+    {% endif %}
+</div>
+
+<div class="panel">
+    <h2>Daily Usage Breakdown (Last {{ summary.days }} Days)</h2>
+    {% if summary.daily %}
+    <div class="table-responsive">
+        <table class="usage-table">
+            <thead>
+                <tr>
+                    <th>Date (UTC)</th>
+                    <th class="bar-cell">Relative Volume</th>
+                    <th class="num">Download</th>
+                    <th class="num">Upload</th>
+                    <th class="num">Total</th>
+                    <th class="num">Sessions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for d in summary.daily %}
+                <tr>
+                    <td>{{ d.day }}</td>
+                    <td class="bar-cell">
+                        <div class="mini-bar-bg">
+                            <div class="mini-bar-fill" style="width: {{ '%.1f'|format(d.pct_of_max) }}%;"></div>
+                        </div>
+                    </td>
+                    <td class="num">{{ format_bytes(d.download_bytes) }}</td>
+                    <td class="num">{{ format_bytes(d.upload_bytes) }}</td>
+                    <td class="num"><strong>{{ format_bytes(d.total_bytes) }}</strong></td>
+                    <td class="num">{{ d.sessions }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p style="color: #64748b; font-size: 13px;">No daily usage data available for this period.</p>
+    {% endif %}
+</div>
+{% endblock %}

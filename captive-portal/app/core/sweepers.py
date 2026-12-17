@@ -1032,3 +1032,114 @@ def start_device_expiry_sweeper(app) -> None:
         daemon=True,
         name='device-expiry-sweep',
     ).start()
+
+
+# ---------------------------------------------------------------------------
+# Rolling 30-day data usage threshold sweeper
+# ---------------------------------------------------------------------------
+
+def _should_send_data_usage_alert(
+    enabled: bool,
+    threshold_gb: float,
+    total_gb: float,
+    last_alert_ts: float,
+    cooldown_hours: float,
+    now_ts: float,
+) -> bool:
+    """Pure decision helper for whether a monthly data usage alert should fire."""
+    if not enabled or threshold_gb <= 0:
+        return False
+    if total_gb < threshold_gb:
+        return False
+    cooldown_sec = max(3600.0, cooldown_hours * 3600.0)
+    if last_alert_ts and (now_ts - last_alert_ts) < cooldown_sec:
+        return False
+    return True
+
+
+def _sweep_data_usage_threshold(app) -> None:
+    """Background thread: email traffic admins when 30-day usage exceeds configured GB threshold."""
+    interval = int(os.getenv('DATA_USAGE_SWEEP_INTERVAL', '900'))
+    time.sleep(45 + (os.getpid() % 10))
+
+    while True:
+        try:
+            with app.app_context():
+                from sqlalchemy import text
+                from extensions import db
+                from models import Setting
+                from blueprints.admin.traffic import (
+                    format_bytes,
+                    get_data_usage_alert_config,
+                    query_data_usage_summary,
+                )
+                from email_service import notify_traffic_admins_data_usage_threshold
+
+                try:
+                    lock_ok = db.session.execute(
+                        text("SELECT pg_try_advisory_xact_lock(99043)")
+                    ).scalar()
+                    if not lock_ok:
+                        continue
+
+                    cfg = get_data_usage_alert_config()
+                    if cfg['enabled'] and cfg['threshold_gb'] > 0:
+                        summary = query_data_usage_summary(days=30, top_limit=5)
+                        now_ts = time.time()
+                        if _should_send_data_usage_alert(
+                            enabled=cfg['enabled'],
+                            threshold_gb=cfg['threshold_gb'],
+                            total_gb=summary['total_gb'],
+                            last_alert_ts=cfg['last_alert_ts'],
+                            cooldown_hours=cfg['cooldown_hours'],
+                            now_ts=now_ts,
+                        ):
+                            alert_payload = {
+                                'total_gb': summary['total_gb'],
+                                'threshold_gb': cfg['threshold_gb'],
+                                'upload_str': format_bytes(summary['total_upload']),
+                                'download_str': format_bytes(summary['total_download']),
+                                'total_str': format_bytes(summary['total_bytes']),
+                                'top_users': [
+                                    {
+                                        'name': u['name'],
+                                        'email': u['email'],
+                                        'upload_str': format_bytes(u['upload_bytes']),
+                                        'download_str': format_bytes(u['download_bytes']),
+                                        'total_str': format_bytes(u['total_bytes']),
+                                    }
+                                    for u in summary['top_users'][:5]
+                                ],
+                            }
+                            sent = notify_traffic_admins_data_usage_threshold(alert_payload)
+                            if sent > 0:
+                                row = Setting.query.filter_by(key='data_usage_last_alert_ts').first()
+                                if row is None:
+                                    db.session.add(Setting(key='data_usage_last_alert_ts', value=str(int(now_ts))))
+                                else:
+                                    row.value = str(int(now_ts))
+                                db.session.commit()
+                                logger.info(
+                                    "Sent data usage threshold alert to %d admin(s): %.2f GB >= %.2f GB",
+                                    sent, summary['total_gb'], cfg['threshold_gb'],
+                                )
+                    db.session.commit()
+                finally:
+                    db.session.remove()
+        except Exception as exc:
+            logger.warning("Data usage threshold sweep failed: %s", exc)
+
+        heartbeat('data-usage-sweep')
+        time.sleep(interval)
+
+
+def start_data_usage_sweeper(app) -> None:
+    enabled = os.getenv('DATA_USAGE_SWEEP_ENABLED', 'true').strip().lower()
+    if enabled in {'0', 'false', 'no', 'off'}:
+        return
+    threading.Thread(
+        target=_sweep_data_usage_threshold,
+        args=(app,),
+        daemon=True,
+        name='data-usage-sweep',
+    ).start()

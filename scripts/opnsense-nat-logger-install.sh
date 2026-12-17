@@ -40,12 +40,13 @@ send_log() {
 
 send_log "NAT Logger starting"
 
-# FreeBSD/OPNsense pfctl -s state outbound NAT lines look like:
+# FreeBSD/OPNsense pfctl -s state -v outbound NAT blocks look like:
 #   all tcp 192.168.68.102:46624 (10.7.11.7:49535) -> 52.98.145.98:443  ESTABLISHED:ESTABLISHED
-# (WAN addr:port first, local client addr:port in parentheses.)
+#      age 00:01:12, expires in 23:59:59, 14:22 pkts, 2100:18432 bytes, rule 95
+# (WAN addr:port first, local client addr:port in parentheses; counters are out:in = sent:recv.)
 # Also handles reversed parens and non-NAT "local:port -> dst:port" lines.
 parse_and_log() {
-    pfctl -s state 2>/dev/null | awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
+    pfctl -s state -v 2>/dev/null | awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
         function ip2i(a, p) {
             if (split(a, p, ".") != 4) return -1
             return ((p[1]*256 + p[2])*256 + p[3])*256 + p[4]
@@ -54,11 +55,38 @@ parse_and_log() {
             n = ip2i(ip)
             return (n >= min_i && n <= max_i)
         }
+        function flush_pending() {
+            if (p_src != "") {
+                print p_src, p_sport, p_dst, p_dport, (p_wan != "" ? p_wan : "-"), p_pkts, p_bsent, p_brecv
+                p_src = p_sport = p_dst = p_dport = p_wan = ""
+                p_pkts = p_bsent = p_brecv = "-"
+            }
+        }
         BEGIN {
             min_i = ip2i(min)
             max_i = ip2i(max)
+            p_src = ""; p_pkts = p_bsent = p_brecv = "-"
+        }
+        /^[[:space:]]/ {
+            if (p_src != "" && $0 ~ /bytes/) {
+                if (match($0, /[0-9]+:[0-9]+[[:space:]]+pkts/)) {
+                    s = substr($0, RSTART, RLENGTH)
+                    sub(/[[:space:]]+pkts$/, "", s)
+                    split(s, pk, ":")
+                    p_pkts = sprintf("%.0f", pk[1] + pk[2])
+                }
+                if (match($0, /[0-9]+:[0-9]+[[:space:]]+bytes/)) {
+                    s = substr($0, RSTART, RLENGTH)
+                    sub(/[[:space:]]+bytes$/, "", s)
+                    split(s, by, ":")
+                    p_bsent = by[1]
+                    p_brecv = by[2]
+                }
+            }
+            next
         }
         {
+            flush_pending()
             proto_ok = 0
             arrow = 0
             for (i = 1; i <= NF; i++) {
@@ -97,21 +125,40 @@ parse_and_log() {
                 }
             }
 
-            if (src != "" && sport != "" && dst != "" && dport != "")
-                print src, sport, dst, dport, (wan_port != "" ? wan_port : "-")
+            if (src != "" && sport != "" && dst != "" && dport != "") {
+                p_src = src; p_sport = sport; p_dst = dst; p_dport = dport
+                p_wan = wan_port; p_pkts = "-"; p_bsent = "-"; p_brecv = "-"
+            }
         }
-    ' | while read -r src_ip sport dst_ip dport wan_port; do
+        END { flush_pending() }
+    ' | while read -r src_ip sport dst_ip dport wan_port pkts bsent brecv; do
         [ -n "$src_ip" ] || continue
         conn_id="${src_ip}:${sport}:${dst_ip}:${dport}"
-        if grep -q "^${conn_id}$" "$STATE_FILE" 2>/dev/null; then
-            continue
+        # Re-emit when new or when cumulative byte total has increased by >= 64 KB
+        total_bytes=0
+        if [ "$bsent" != "-" ] && [ "$brecv" != "-" ]; then
+            total_bytes=$((bsent + brecv))
         fi
-        echo "$conn_id" >> "$STATE_FILE"
+        prev_line=$(grep "^${conn_id}|" "$STATE_FILE" 2>/dev/null | tail -n 1 || true)
+        if [ -n "$prev_line" ]; then
+            prev_bytes=$(printf '%s' "$prev_line" | cut -d'|' -f2)
+            prev_bytes=${prev_bytes:-0}
+            if [ $((total_bytes - prev_bytes)) -lt 65536 ]; then
+                continue
+            fi
+        fi
+        echo "${conn_id}|${total_bytes}" >> "$STATE_FILE"
+        extra=""
         if [ -n "$wan_port" ] && [ "$wan_port" != "-" ]; then
-            send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport} wan_src_port=${wan_port}"
-        else
-            send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
+            extra="${extra} wan_src_port=${wan_port}"
         fi
+        if [ -n "$pkts" ] && [ "$pkts" != "-" ]; then
+            extra="${extra} packets=${pkts}"
+        fi
+        if [ -n "$bsent" ] && [ "$bsent" != "-" ] && [ -n "$brecv" ] && [ "$brecv" != "-" ]; then
+            extra="${extra} bytes_sent=${bsent} bytes_recv=${brecv}"
+        fi
+        send_log "SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}${extra}"
     done
 
     if [ -f "$STATE_FILE" ]; then

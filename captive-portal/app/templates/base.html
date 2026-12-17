@@ -437,6 +437,8 @@
             {% if current_user.can_view_traffic %}
             <a href="{{ url_for('admin.traffic.traffic') }}"
                class="{% if request.endpoint == 'admin.traffic.traffic' %}active{% endif %}">Traffic Viewer</a>
+            <a href="{{ url_for('admin.traffic.data_usage') }}"
+               class="{% if request.endpoint == 'admin.traffic.data_usage' %}active{% endif %}">Data Usage</a>
             {% endif %}
             {% if current_user.can_manage_vlans %}
             <a href="{{ url_for('admin.vlans.vlan_config') }}"

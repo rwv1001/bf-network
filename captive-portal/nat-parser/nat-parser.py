@@ -126,6 +126,8 @@ class NATParser:
         port_match = re.search(r'\bwan_src_port=(\d+)\b', line)
         event_match = re.search(r'\bevent=(NEW|UPDATE|DESTROY)\b', line)
         packets_match = re.search(r'\bpackets=(\d+)\b', line)
+        bsent_match = re.search(r'\bbytes_sent=(\d+)\b', line)
+        brecv_match = re.search(r'\bbytes_recv=(\d+)\b', line)
         wan_src_port = int(port_match.group(1)) if port_match else None
         if wan_src_port is not None and not 1 <= wan_src_port <= 65535:
             wan_src_port = None
@@ -133,12 +135,20 @@ class NATParser:
         packets = int(packets_match.group(1)) if packets_match else None
         if packets is not None and packets > 2147483647:
             packets = None
+        bytes_sent = int(bsent_match.group(1)) if bsent_match else None
+        bytes_recv = int(brecv_match.group(1)) if brecv_match else None
+        if bytes_sent is not None and bytes_sent > 9223372036854775807:
+            bytes_sent = None
+        if bytes_recv is not None and bytes_recv > 9223372036854775807:
+            bytes_recv = None
         return (timestamp, src_ip, int(src_port), dst_ip, int(dst_port),
-                wan_src_port, event_match.group(1) if event_match else 'LEGACY', packets)
+                wan_src_port, event_match.group(1) if event_match else 'LEGACY',
+                packets, bytes_sent, bytes_recv)
 
     def process_nat_entry(self, timestamp, src_ip, src_port, dst_ip, dst_port,
-                          wan_src_port=None, event_type='LEGACY', actual_packets=None):
-        """Use conntrack packet counters, not the number of received syslog lines."""
+                          wan_src_port=None, event_type='LEGACY', actual_packets=None,
+                          bytes_sent=None, bytes_recv=None):
+        """Use conntrack packet/byte counters, not the number of received syslog lines."""
         key = (src_ip, src_port, dst_ip, dst_port)
         session = self.active_sessions.get(key)
         if session:
@@ -150,7 +160,8 @@ class NATParser:
                 session = self.active_sessions.get(key)
         if session is None:
             self._start_new_session(key, timestamp, wan_src_port,
-                                    event_type, actual_packets)
+                                    event_type, actual_packets,
+                                    bytes_sent, bytes_recv)
             session = self.active_sessions[key]
         else:
             session['start'] = min(session['start'], timestamp)
@@ -163,6 +174,16 @@ class NATParser:
                     session['packet_count'] = actual_packets
                 else:
                     session['packet_count'] = max(session['packet_count'], actual_packets)
+            if bytes_sent is not None:
+                if session['bytes_sent'] is None:
+                    session['bytes_sent'] = bytes_sent
+                else:
+                    session['bytes_sent'] = max(session['bytes_sent'], bytes_sent)
+            if bytes_recv is not None:
+                if session['bytes_received'] is None:
+                    session['bytes_received'] = bytes_recv
+                else:
+                    session['bytes_received'] = max(session['bytes_received'], bytes_recv)
             session['start_event_seen'] |= event_type == 'NEW'
             session['end_event_seen'] |= event_type == 'DESTROY'
             session['conntrack_v2'] |= event_type != 'LEGACY'
@@ -171,7 +192,8 @@ class NATParser:
             self._close_session(key, session)
 
     def _start_new_session(self, session_key, timestamp,
-                           wan_src_port=None, event_type='LEGACY', actual_packets=None):
+                           wan_src_port=None, event_type='LEGACY', actual_packets=None,
+                           bytes_sent=None, bytes_recv=None):
         src_ip, src_port, dst_ip, dst_port = session_key
         self.active_sessions[session_key] = {
             'src_ip': src_ip, 'src_port': src_port,
@@ -180,6 +202,8 @@ class NATParser:
             'wan_src_port': wan_src_port,
             'event_count': 1,
             'packet_count': actual_packets,  # None if no kernel counters
+            'bytes_sent': bytes_sent,
+            'bytes_received': bytes_recv,
             'start_event_seen': event_type == 'NEW',
             'end_event_seen': event_type == 'DESTROY',
             'conntrack_v2': event_type != 'LEGACY',
@@ -243,14 +267,17 @@ class NATParser:
                 cur.execute("""
                     INSERT INTO nat_sessions
                         (src_ip, src_port, dst_ip, dst_port, session_start,
-                         session_end, packet_count, event_count, wan_src_port,
+                         session_end, packet_count, bytes_sent, bytes_received,
+                         event_count, wan_src_port,
                          start_event_seen, end_event_seen,
                          src_mac, switch_iface, switch_host)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (src_ip, src_port, dst_ip, dst_port, session_start)
                     DO UPDATE SET
                         session_end = GREATEST(nat_sessions.session_end, EXCLUDED.session_end),
                         packet_count = GREATEST(nat_sessions.packet_count, EXCLUDED.packet_count),
+                        bytes_sent = GREATEST(nat_sessions.bytes_sent, EXCLUDED.bytes_sent),
+                        bytes_received = GREATEST(nat_sessions.bytes_received, EXCLUDED.bytes_received),
                         event_count = GREATEST(nat_sessions.event_count, EXCLUDED.event_count),
                         wan_src_port = COALESCE(EXCLUDED.wan_src_port, nat_sessions.wan_src_port),
                         start_event_seen = nat_sessions.start_event_seen OR EXCLUDED.start_event_seen,
@@ -262,7 +289,8 @@ class NATParser:
                     session['src_ip'], session['src_port'],
                     session['dst_ip'], session['dst_port'],
                     session['start'], session['last_seen'],
-                    session['packet_count'], session['event_count'],
+                    session['packet_count'], session['bytes_sent'],
+                    session['bytes_received'], session['event_count'],
                     session['wan_src_port'], session['start_event_seen'],
                     session['end_event_seen'], src_mac, switch_iface, switch_host,
                 ))
@@ -419,14 +447,17 @@ class NATParser:
                     cur.execute("""
                         INSERT INTO nat_sessions
                             (src_ip, src_port, dst_ip, dst_port, session_start,
-                             session_end, packet_count, event_count, wan_src_port,
+                             session_end, packet_count, bytes_sent, bytes_received,
+                             event_count, wan_src_port,
                              start_event_seen, end_event_seen,
                              src_mac, switch_iface, switch_host)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (src_ip, src_port, dst_ip, dst_port, session_start)
                         DO UPDATE SET
                             session_end = GREATEST(nat_sessions.session_end, EXCLUDED.session_end),
                             packet_count = GREATEST(nat_sessions.packet_count, EXCLUDED.packet_count),
+                            bytes_sent = GREATEST(nat_sessions.bytes_sent, EXCLUDED.bytes_sent),
+                            bytes_received = GREATEST(nat_sessions.bytes_received, EXCLUDED.bytes_received),
                             event_count = GREATEST(nat_sessions.event_count, EXCLUDED.event_count),
                             wan_src_port = COALESCE(EXCLUDED.wan_src_port, nat_sessions.wan_src_port),
                             start_event_seen = nat_sessions.start_event_seen OR EXCLUDED.start_event_seen,
@@ -438,7 +469,8 @@ class NATParser:
                         session['src_ip'], session['src_port'],
                         session['dst_ip'], session['dst_port'],
                         session['start'], session['last_seen'],
-                        session['packet_count'], session['event_count'],
+                        session['packet_count'], session['bytes_sent'],
+                        session['bytes_received'], session['event_count'],
                         session['wan_src_port'], session['start_event_seen'],
                         session['end_event_seen'],
                         port_info.get('src_mac'), port_info.get('switch_iface'),

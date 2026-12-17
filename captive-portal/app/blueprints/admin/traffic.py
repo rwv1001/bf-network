@@ -11,11 +11,11 @@ import os
 
 from datetime import datetime, timedelta
 
-from flask import Blueprint, redirect, render_template, request, url_for
+from flask import Blueprint, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 
 from extensions import db
-from models import Admin
+from models import Admin, Setting
 from core.auth import permission_required
 
 logger = logging.getLogger(__name__)
@@ -461,4 +461,320 @@ def traffic():
         selected_columns=selected_columns, filters=filters,
         per_page=per_page, using_dns_fallback=using_dns_fallback,
         dns=dns, nat=nat, link_for=link_for,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Data Usage (upload / download, highest users, monthly threshold alerts)
+# ---------------------------------------------------------------------------
+
+BYTES_PER_GB = 1024 ** 3
+
+
+def format_bytes(num_bytes) -> str:
+    """Format a byte count into a human-readable string (B, KB, MB, GB, TB)."""
+    try:
+        val = float(num_bytes or 0)
+    except (TypeError, ValueError):
+        return '0 B'
+    if val < 0:
+        val = 0.0
+    units = ('B', 'KB', 'MB', 'GB', 'TB', 'PB')
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f'{int(val)} B'
+    return f'{val:.2f} {units[idx]}'
+
+
+def _get_setting_value(key: str, default: str = '') -> str:
+    row = Setting.query.filter_by(key=key).first()
+    if row is None or row.value is None:
+        return default
+    return str(row.value)
+
+
+def _set_setting_value(key: str, value: str) -> None:
+    row = Setting.query.filter_by(key=key).first()
+    if row is None:
+        db.session.add(Setting(key=key, value=str(value)))
+    else:
+        row.value = str(value)
+
+
+def get_data_usage_alert_config() -> dict:
+    """Load monthly data usage threshold alert configuration from settings."""
+    enabled = _get_setting_value('data_usage_alert_enabled', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+    try:
+        threshold_gb = float(_get_setting_value('data_usage_threshold_gb', '0') or 0)
+    except ValueError:
+        threshold_gb = 0.0
+    try:
+        cooldown_hours = float(_get_setting_value('data_usage_alert_cooldown_hours', '24') or 24)
+    except ValueError:
+        cooldown_hours = 24.0
+    last_alert_ts_raw = _get_setting_value('data_usage_last_alert_ts', '')
+    last_alert_dt = None
+    try:
+        if last_alert_ts_raw:
+            last_alert_dt = datetime.utcfromtimestamp(float(last_alert_ts_raw))
+    except (ValueError, OSError):
+        last_alert_dt = None
+    return {
+        'enabled': enabled,
+        'threshold_gb': max(0.0, threshold_gb),
+        'cooldown_hours': max(1.0, cooldown_hours),
+        'last_alert_ts': float(last_alert_ts_raw) if last_alert_ts_raw else 0.0,
+        'last_alert_dt': last_alert_dt,
+    }
+
+
+def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
+    """Aggregate upload/download bytes, daily totals, top users, and top devices.
+
+    Filters to metered rows (indexed via idx_nat_sessions_metered_start) and
+    aggregates by device BEFORE joining to ip_leases/device_ownership/users so
+    even 1M+ sessions complete in milliseconds.
+    """
+    from sqlalchemy import text
+
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    excluded = sorted(_pi_self_ips() | _infra_ips())
+    params = {'cutoff': cutoff, 'excluded': excluded}
+
+    # 1. Daily totals (also gives overall upload, download, metered count, and earliest metered timestamp)
+    daily_rows = db.session.execute(
+        text("""
+            SELECT
+                DATE_TRUNC('day', session_start)::date AS day,
+                COALESCE(SUM(COALESCE(bytes_sent, 0)), 0)::bigint AS upload_bytes,
+                COALESCE(SUM(COALESCE(bytes_received, 0)), 0)::bigint AS download_bytes,
+                COUNT(*)::bigint AS sessions,
+                MIN(session_start) AS first_seen
+            FROM nat_sessions
+            WHERE session_start >= :cutoff
+              AND (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+              AND NOT (host(src_ip) = ANY(:excluded))
+            GROUP BY 1
+            ORDER BY 1 DESC
+        """),
+        params,
+    ).mappings().all()
+
+    total_upload = 0
+    total_download = 0
+    metered_sessions = 0
+    first_metered_at = None
+    daily = []
+    max_daily_bytes = 0
+    for r in daily_rows:
+        up = int(r['upload_bytes'] or 0)
+        down = int(r['download_bytes'] or 0)
+        sess = int(r['sessions'] or 0)
+        tot = up + down
+        total_upload += up
+        total_download += down
+        metered_sessions += sess
+        if r['first_seen'] and (first_metered_at is None or r['first_seen'] < first_metered_at):
+            first_metered_at = r['first_seen']
+        if tot > max_daily_bytes:
+            max_daily_bytes = tot
+        daily.append({
+            'day': r['day'],
+            'upload_bytes': up,
+            'download_bytes': down,
+            'total_bytes': tot,
+            'sessions': sess,
+        })
+    for item in daily:
+        item['pct_of_max'] = (item['total_bytes'] / max_daily_bytes * 100.0) if max_daily_bytes > 0 else 0.0
+    total_bytes = total_upload + total_download
+
+    # 2. Aggregate per device first, then enrich the small set of devices with owner info
+    device_rows = db.session.execute(
+        text("""
+            WITH dev_agg AS (
+                SELECT
+                    COALESCE(src_mac, host(src_ip)) AS device_key,
+                    MAX(src_mac) AS mac_address,
+                    MAX(host(src_ip)) AS last_ip,
+                    COUNT(*)::bigint AS sessions,
+                    COALESCE(SUM(COALESCE(bytes_sent, 0)), 0)::bigint AS upload_bytes,
+                    COALESCE(SUM(COALESCE(bytes_received, 0)), 0)::bigint AS download_bytes,
+                    COALESCE(SUM(COALESCE(bytes_sent, 0) + COALESCE(bytes_received, 0)), 0)::bigint AS total_bytes
+                FROM nat_sessions
+                WHERE session_start >= :cutoff
+                  AND (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+                  AND NOT (host(src_ip) = ANY(:excluded))
+                GROUP BY COALESCE(src_mac, host(src_ip))
+            ),
+            resolved AS (
+                SELECT
+                    da.*,
+                    COALESCE(da.mac_address, il.mac_address) AS resolved_mac
+                FROM dev_agg da
+                LEFT JOIN LATERAL (
+                    SELECT mac_address
+                    FROM ip_leases
+                    WHERE ip_address = da.last_ip
+                    ORDER BY lease_start DESC
+                    LIMIT 1
+                ) il ON da.mac_address IS NULL
+            )
+            SELECT
+                r.resolved_mac AS mac_address,
+                r.last_ip,
+                r.sessions,
+                r.upload_bytes,
+                r.download_bytes,
+                r.total_bytes,
+                d.device_name,
+                COALESCE(u.id, 0) AS user_id,
+                COALESCE(u.email, 'Unattributed') AS owner_email,
+                COALESCE(u.first_name, '') AS first_name,
+                COALESCE(u.last_name, '') AS last_name
+            FROM resolved r
+            LEFT JOIN devices d ON d.mac_address = r.resolved_mac
+            LEFT JOIN LATERAL (
+                SELECT user_id
+                FROM device_ownership
+                WHERE mac_address = r.resolved_mac
+                ORDER BY (end_datetime IS NULL) DESC, start_datetime DESC
+                LIMIT 1
+            ) do_cur ON r.resolved_mac IS NOT NULL
+            LEFT JOIN users u ON u.id = do_cur.user_id
+            ORDER BY r.total_bytes DESC, r.sessions DESC
+        """),
+        params,
+    ).mappings().all()
+
+    active_devices = len(device_rows)
+    top_devices = []
+    users_agg = {}
+
+    for r in device_rows:
+        up = int(r['upload_bytes'] or 0)
+        down = int(r['download_bytes'] or 0)
+        tot = int(r['total_bytes'] or 0)
+        sess = int(r['sessions'] or 0)
+        owner_name = f"{r['first_name'] or ''} {r['last_name'] or ''}".strip()
+        uid = int(r['user_id'] or 0)
+        email = r['owner_email'] or 'Unattributed'
+
+        if len(top_devices) < top_limit:
+            top_devices.append({
+                'mac_address': r['mac_address'] or '—',
+                'last_ip': r['last_ip'] or '—',
+                'device_name': r['device_name'] or '—',
+                'owner': owner_name or (email if uid else 'Unattributed'),
+                'owner_email': email if uid else '',
+                'sessions': sess,
+                'upload_bytes': up,
+                'download_bytes': down,
+                'total_bytes': tot,
+                'share_pct': (tot / total_bytes * 100.0) if total_bytes > 0 else 0.0,
+            })
+
+        ukey = (uid, email)
+        uentry = users_agg.get(ukey)
+        if uentry is None:
+            users_agg[ukey] = {
+                'user_id': uid,
+                'email': email,
+                'name': owner_name or (email if uid else 'Unattributed'),
+                'device_count': 1,
+                'sessions': sess,
+                'upload_bytes': up,
+                'download_bytes': down,
+                'total_bytes': tot,
+            }
+        else:
+            uentry['device_count'] += 1
+            uentry['sessions'] += sess
+            uentry['upload_bytes'] += up
+            uentry['download_bytes'] += down
+            uentry['total_bytes'] += tot
+
+    top_users = sorted(
+        users_agg.values(),
+        key=lambda u: (u['total_bytes'], u['sessions']),
+        reverse=True,
+    )[:top_limit]
+    for u in top_users:
+        u['share_pct'] = (u['total_bytes'] / total_bytes * 100.0) if total_bytes > 0 else 0.0
+
+    return {
+        'days': days,
+        'total_upload': total_upload,
+        'total_download': total_download,
+        'total_bytes': total_bytes,
+        'total_gb': total_bytes / BYTES_PER_GB,
+        'total_sessions': metered_sessions,
+        'metered_sessions': metered_sessions,
+        'active_devices': active_devices,
+        'first_metered_at': first_metered_at,
+        'daily': daily,
+        'top_users': top_users,
+        'top_devices': top_devices,
+    }
+
+
+@traffic_bp.route('/data-usage', methods=['GET', 'POST'])
+@login_required
+@permission_required('view_traffic')
+def data_usage():
+    """Monthly upload/download data usage, highest users, and threshold alert config."""
+    if request.method == 'POST':
+        enabled = bool(request.form.get('alert_enabled'))
+        raw_threshold = (request.form.get('threshold_gb') or '').strip()
+        raw_cooldown = (request.form.get('cooldown_hours') or '24').strip()
+        try:
+            threshold_gb = float(raw_threshold) if raw_threshold else 0.0
+            if threshold_gb < 0:
+                raise ValueError('Threshold must be non-negative')
+        except ValueError:
+            flash('Please enter a valid non-negative number for the monthly threshold (GB).', 'error')
+            return redirect(url_for('admin.traffic.data_usage'))
+        try:
+            cooldown_hours = float(raw_cooldown) if raw_cooldown else 24.0
+            if cooldown_hours < 1:
+                raise ValueError('Cooldown must be at least 1 hour')
+        except ValueError:
+            flash('Alert cooldown must be at least 1 hour.', 'error')
+            return redirect(url_for('admin.traffic.data_usage'))
+
+        _set_setting_value('data_usage_alert_enabled', 'true' if enabled else 'false')
+        _set_setting_value('data_usage_threshold_gb', f'{threshold_gb:g}')
+        _set_setting_value('data_usage_alert_cooldown_hours', f'{cooldown_hours:g}')
+        if request.form.get('reset_cooldown'):
+            _set_setting_value('data_usage_last_alert_ts', '')
+        db.session.commit()
+        flash('Data usage alert settings saved.', 'success')
+        return redirect(url_for('admin.traffic.data_usage', days=request.args.get('days', 30)))
+
+    try:
+        days = int(request.args.get('days', 30))
+    except ValueError:
+        days = 30
+    if days not in (7, 30, 90):
+        days = 30
+
+    summary = query_data_usage_summary(days=days, top_limit=25)
+    # Threshold is always evaluated against rolling 30-day usage
+    monthly_summary = summary if days == 30 else query_data_usage_summary(days=30, top_limit=5)
+    alert_cfg = get_data_usage_alert_config()
+
+    threshold_pct = None
+    if alert_cfg['threshold_gb'] > 0:
+        threshold_pct = (monthly_summary['total_gb'] / alert_cfg['threshold_gb']) * 100.0
+
+    return render_template(
+        'admin_data_usage.html',
+        summary=summary,
+        monthly_summary=monthly_summary,
+        alert_cfg=alert_cfg,
+        threshold_pct=threshold_pct,
+        format_bytes=format_bytes,
     )

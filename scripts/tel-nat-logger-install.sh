@@ -42,43 +42,68 @@ CURRENT_FILE="/tmp/tel_nat_current"
 
 logger -t "$SYSLOG_TAG" "${SYSLOG_TAG}: NAT Logger starting - logging via system syslog"
 
+sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
+
 poll_count=0
 while true; do
     poll_count=$((poll_count + 1))
 
     # Read all TCP/UDP entries where the source IP is in the user VLAN range.
-    # Output sorted lines of "src_ip:sport:dst_ip:dport" — one per connection.
+    # Output sorted lines of "src_ip:sport:dst_ip:dport|pkts|bsent|brecv".
     awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
     function ip2i(a,   p) { split(a,p,"."); return ((p[1]*256+p[2])*256+p[3])*256+p[4] }
     ($3 == "tcp" || $3 == "udp") {
-        src=""; dst=""; sport=""; dport=""
+        src=""; dst=""; sport=""; dport=""; po=""; pr=""; bo=""; br=""; np=0; nb=0
         for (i = 1; i <= NF; i++) {
             if ($i ~ /^src=/ && src   == "") { split($i,a,"="); src   = a[2] }
             if ($i ~ /^dst=/ && dst   == "") { split($i,a,"="); dst   = a[2] }
             if ($i ~ /^sport=/ && sport == "") { split($i,a,"="); sport = a[2] }
             if ($i ~ /^dport=/ && dport == "") { split($i,a,"="); dport = a[2] }
+            if ($i ~ /^packets=/) { np++; split($i,a,"="); if (np==1) po=a[2]; else if (np==2) pr=a[2] }
+            if ($i ~ /^bytes=/) { nb++; split($i,a,"="); if (nb==1) bo=a[2]; else if (nb==2) br=a[2] }
         }
-        if (src != "" && ip2i(src) >= ip2i(min) && ip2i(src) <= ip2i(max))
-            print src ":" sport ":" dst ":" dport
+        if (src != "" && ip2i(src) >= ip2i(min) && ip2i(src) <= ip2i(max)) {
+            pk = (np>=2 && po ~ /^[0-9]+$/ && pr ~ /^[0-9]+$/) ? sprintf("%.0f", po+pr) : "-"
+            bs = (nb>=2 && bo ~ /^[0-9]+$/) ? bo : "-"
+            brv = (nb>=2 && br ~ /^[0-9]+$/) ? br : "-"
+            print src ":" sport ":" dst ":" dport "|" pk "|" bs "|" brv
+        }
     }' /proc/net/nf_conntrack 2>/dev/null | sort > "$CURRENT_FILE"
 
+    emit_line() {
+        key=$(printf '%s' "$1" | cut -d'|' -f1)
+        pk=$(printf '%s' "$1" | cut -d'|' -f2)
+        bs=$(printf '%s' "$1" | cut -d'|' -f3)
+        brv=$(printf '%s' "$1" | cut -d'|' -f4)
+        src_ip=$(printf '%s' "$key" | cut -d: -f1)
+        sport=$(printf '%s' "$key" | cut -d: -f2)
+        dst_ip=$(printf '%s' "$key" | cut -d: -f3)
+        dport=$(printf '%s' "$key" | cut -d: -f4)
+        extra=""
+        [ -n "$pk" ] && [ "$pk" != "-" ] && extra="${extra} packets=${pk}"
+        [ -n "$bs" ] && [ "$bs" != "-" ] && [ -n "$brv" ] && [ "$brv" != "-" ] && extra="${extra} bytes_sent=${bs} bytes_recv=${brv}"
+        logger -t "$SYSLOG_TAG" \
+            "${SYSLOG_TAG}: SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}${extra}"
+    }
+
     if [ "$((poll_count % HEARTBEAT_POLLS))" -eq 0 ]; then
-        # Heartbeat: re-log all current connections so the viewer sees persistent sessions
-        while IFS=: read -r src_ip sport dst_ip dport; do
-            logger -t "$SYSLOG_TAG" \
-                "${SYSLOG_TAG}: SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
+        # Heartbeat: re-log all current connections with updated byte counters
+        while IFS= read -r row; do
+            [ -n "$row" ] && emit_line "$row"
         done < "$CURRENT_FILE"
     elif [ -f "$STATE_FILE" ]; then
         # Normal poll: log only new connections since last poll
-        comm -23 "$CURRENT_FILE" "$STATE_FILE" | while IFS=: read -r src_ip sport dst_ip dport; do
-            logger -t "$SYSLOG_TAG" \
-                "${SYSLOG_TAG}: SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
-        done
+        cut -d'|' -f1 "$STATE_FILE" | sort -u > "${STATE_FILE}.keys"
+        while IFS= read -r row; do
+            key=$(printf '%s' "$row" | cut -d'|' -f1)
+            if ! grep -qxF "$key" "${STATE_FILE}.keys" 2>/dev/null; then
+                emit_line "$row"
+            fi
+        done < "$CURRENT_FILE"
     else
         # First poll — log everything to populate the viewer immediately
-        while IFS=: read -r src_ip sport dst_ip dport; do
-            logger -t "$SYSLOG_TAG" \
-                "${SYSLOG_TAG}: SNAT: local_src=${src_ip}:${sport} dst=${dst_ip}:${dport}"
+        while IFS= read -r row; do
+            [ -n "$row" ] && emit_line "$row"
         done < "$CURRENT_FILE"
     fi
 
