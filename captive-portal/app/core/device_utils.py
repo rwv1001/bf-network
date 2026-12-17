@@ -343,8 +343,7 @@ def unregister_device(device: Device, commit: bool = True) -> None:
                 kea.force_lease_renewal(mac_address, ip_address=lease["ip-address"])
     except Exception as exc:
         logger.warning("unregister_device: Kea error for %s: %s", mac_address, exc)
-    if device.connection_type == 'wired':
-        send_coa_disconnect(mac_address)
+    was_wired = (device.connection_type == 'wired')
 
     # Close ownership history record
     close_ownership(mac_address, commit=False)
@@ -367,8 +366,16 @@ def unregister_device(device: Device, commit: bool = True) -> None:
 
     if commit:
         db.session.commit()
+        if was_wired and send_coa_disconnect(mac_address):
+            try:
+                from core.network import replug_switch_port_for_mac
+                replug_switch_port_for_mac(mac_address)
+            except Exception as exc:
+                logger.warning("unregister_device: replug failed for %s: %s", mac_address, exc)
         from core.network import cleanup_orphan_hijack_rules
         cleanup_orphan_hijack_rules()
+    elif was_wired:
+        send_coa_disconnect(mac_address)
 
 
 def apply_approval_expiry(user, device, target_vlan, expiry_date, expiry_scope: str) -> str:

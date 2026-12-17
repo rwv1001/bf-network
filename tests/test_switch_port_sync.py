@@ -312,6 +312,7 @@ Vlan1                UP   --      --     --   --
 
         def fake_exec(sql, params=None):
             if 'UPDATE switch_ports' in sql:
+                self.assertNotIn('UPPER(:link)', sql)
                 updates.append(params)
                 return SimpleNamespace()
             return SimpleNamespace(fetchall=lambda: [])
@@ -325,8 +326,57 @@ Vlan1                UP   --      --     --   --
         self.assertTrue(res['refreshed'])
         self.assertEqual(res['updated'], {'10.7.99.31': 4})
         self.assertEqual(len(updates), 4)
+        self.assertTrue(all('is_up' in u for u in updates))
+        up_map = {u['name']: u['is_up'] for u in updates}
+        self.assertTrue(up_map['GE1/0/1'])
+        self.assertFalse(up_map['GE1/0/2'])
         self.assertEqual(len(commits), 1)
         self.assertIn('pg_advisory_unlock', lock_ops[-1])
+
+
+class WiredUnregisterAndReplugTests(TestCase):
+
+    def test_admin_delete_device_commits_then_disconnects_and_replugs_wired(self):
+        events = []
+        dev = SimpleNamespace(
+            mac_address='84:47:09:49:d5:06',
+            ip_address='10.7.21.15',
+            assigned_vlan=21,
+            current_vlan=21,
+            connection_type='wired',
+            internet_accessible=False,
+        )
+        bindings = {
+            'Device': SimpleNamespace(query=SimpleNamespace(get_or_404=lambda _id: dev)),
+            'is_blocked_pool_ip': lambda _ip: False,
+            '_get_kea': lambda: None,
+            'close_ownership': lambda mac, commit=False: events.append(('close_ownership', mac)),
+            'sync_registration_status': lambda d: events.append(('sync', d.stale)),
+            'central_client': SimpleNamespace(
+                queue_device_unregistered=lambda mac: events.append(('central', mac)),
+            ),
+            'db': SimpleNamespace(session=SimpleNamespace(commit=lambda: events.append(('commit',)))),
+            'send_coa_disconnect': lambda mac: events.append(('coa_disconnect', mac)) or True,
+            '_replug_switch_port_for_mac': lambda mac: events.append(('replug', mac)) or True,
+            'cleanup_orphan_hijack_rules': lambda: events.append(('cleanup',)),
+            'flash': lambda *a, **kw: None,
+            'logger': SimpleNamespace(info=lambda *a, **kw: None, warning=lambda *a, **kw: None),
+            'redirect': lambda url: url,
+            'url_for': lambda ep: ep,
+        }
+        load_names(APP / 'blueprints/admin/devices.py', {'delete_device'}, bindings)
+        bindings['delete_device'](2348)
+
+        commit_idx = events.index(('commit',))
+        coa_idx = events.index(('coa_disconnect', '84:47:09:49:d5:06'))
+        replug_idx = events.index(('replug', '84:47:09:49:d5:06'))
+        self.assertLess(commit_idx, coa_idx)
+        self.assertLess(coa_idx, replug_idx)
+
+    def test_replug_script_uses_psql_database_url_for_cache_lookup_and_update(self):
+        script = (ROOT / 'scripts/hp5130-replug.sh').read_text(encoding='utf-8')
+        self.assertIn('psql "${DATABASE_URL}" -tAc \\\n    "SELECT switch_iface, COALESCE(switch_host, \'\') FROM mac_port_cache', script)
+        self.assertIn('psql "${DATABASE_URL}" -c "$_cache_sql"', script)
 
 
 if __name__ == '__main__':

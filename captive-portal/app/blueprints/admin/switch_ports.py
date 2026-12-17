@@ -536,7 +536,7 @@ def refresh_switch_ports() -> dict:
                          link_status, last_discovered, last_seen_up, last_updated)
                     VALUES (
                         :host, :name, :desc, :role, :link, NOW(),
-                        CASE WHEN UPPER(:link) = 'UP' THEN NOW() ELSE NULL END,
+                        CASE WHEN :is_up THEN NOW() ELSE NULL END,
                         NOW()
                     )
                     ON CONFLICT (switch_host, port_name) DO UPDATE SET
@@ -560,6 +560,7 @@ def refresh_switch_ports() -> dict:
                     'desc': p['description'],
                     'role': p['port_role'],
                     'link': p['link_status'],
+                    'is_up': (p['link_status'] or '').upper() == 'UP',
                 }
             )
         db.session.commit()
@@ -626,12 +627,17 @@ def refresh_switch_link_statuses(min_age_sec: int = 0) -> dict:
                             SET link_status = :link,
                                 last_discovered = NOW(),
                                 last_seen_up = CASE
-                                    WHEN UPPER(:link) = 'UP' THEN NOW()
+                                    WHEN :is_up THEN NOW()
                                     ELSE last_seen_up
                                 END
                             WHERE switch_host = :host AND port_name = :name
                         """),
-                        {'host': host, 'name': short_name, 'link': status},
+                        {
+                            'host': host,
+                            'name': short_name,
+                            'link': status,
+                            'is_up': (status or '').upper() == 'UP',
+                        },
                     )
                 db.session.commit()
                 updated[host] = len(links)

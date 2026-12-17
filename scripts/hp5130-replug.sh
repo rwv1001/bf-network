@@ -283,10 +283,17 @@ IFACE=""
 CACHE_IFACE=""
 CACHE_HOST=""
 IS_AP_PORT=0
-if command -v docker >/dev/null 2>&1; then
+CACHE_ROW=""
+if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
+  CACHE_ROW=$(psql "${DATABASE_URL}" -tAc \
+    "SELECT switch_iface, COALESCE(switch_host, '') FROM mac_port_cache WHERE mac_address = '${MAC_COLON}' AND last_seen > NOW() - INTERVAL '${REPLUG_DB_CACHE_TTL} seconds' LIMIT 1" \
+    2>/dev/null | tr -d ' \r' || true)
+elif command -v docker >/dev/null 2>&1; then
   CACHE_ROW=$(docker exec "$REPLUG_DB_CONTAINER" psql -U "$REPLUG_DB_USER" -d "$REPLUG_DB_NAME" -tAc \
     "SELECT switch_iface, COALESCE(switch_host, '') FROM mac_port_cache WHERE mac_address = '${MAC_COLON}' AND last_seen > NOW() - INTERVAL '${REPLUG_DB_CACHE_TTL} seconds' LIMIT 1" \
     2>/dev/null | tr -d ' \r' || true)
+fi
+if [ -n "$CACHE_ROW" ]; then
   CACHE_IFACE=$(echo "$CACHE_ROW" | cut -d'|' -f1 | tr -d '\n')
   CACHE_HOST=$(echo "$CACHE_ROW" | cut -d'|' -f2 | tr -d '\n')
   if [ -n "$CACHE_IFACE" ]; then
@@ -432,15 +439,19 @@ if [ "${IS_AP_PORT}" = "1" ]; then
 fi
 
 # Persist live SSH result to DB cache so future lookups skip SSH
-if [ -z "$CACHE_IFACE" ] && command -v docker >/dev/null 2>&1; then
-  docker exec "$REPLUG_DB_CONTAINER" psql -U "$REPLUG_DB_USER" -d "$REPLUG_DB_NAME" -c \
-    "INSERT INTO mac_port_cache (mac_address, switch_iface, switch_host, last_seen)
+if [ -z "$CACHE_IFACE" ]; then
+  _cache_sql="INSERT INTO mac_port_cache (mac_address, switch_iface, switch_host, last_seen)
      VALUES ('${MAC_COLON}', '${IFACE}', '${REPLUG_TARGET_HOST}', NOW())
      ON CONFLICT (mac_address) DO UPDATE SET
        switch_iface = EXCLUDED.switch_iface, switch_host = EXCLUDED.switch_host, last_seen = EXCLUDED.last_seen;
-     UPDATE devices SET switch_iface = '${IFACE}', switch_host = '${REPLUG_TARGET_HOST}', switch_iface_seen_at = NOW() WHERE mac_address = '${MAC_COLON}';" \
-    2>/dev/null || true
-  log "CACHE_UPDATED mac=$MAC_NORM iface=$IFACE host=$REPLUG_TARGET_HOST"
+     UPDATE devices SET switch_iface = '${IFACE}', switch_host = '${REPLUG_TARGET_HOST}', switch_iface_seen_at = NOW() WHERE mac_address = '${MAC_COLON}';"
+  if [ -n "${DATABASE_URL:-}" ] && command -v psql >/dev/null 2>&1; then
+    psql "${DATABASE_URL}" -c "$_cache_sql" 2>/dev/null || true
+    log "CACHE_UPDATED mac=$MAC_NORM iface=$IFACE host=$REPLUG_TARGET_HOST"
+  elif command -v docker >/dev/null 2>&1; then
+    docker exec "$REPLUG_DB_CONTAINER" psql -U "$REPLUG_DB_USER" -d "$REPLUG_DB_NAME" -c "$_cache_sql" 2>/dev/null || true
+    log "CACHE_UPDATED mac=$MAC_NORM iface=$IFACE host=$REPLUG_TARGET_HOST"
+  fi
 fi
 
 poe_supported() {

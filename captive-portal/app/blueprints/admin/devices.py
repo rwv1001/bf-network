@@ -239,8 +239,7 @@ def delete_device(device_id):
         except Exception as exc:
             logger.warning("Kea unregister failed for %s: %s", mac_address, exc)
 
-    if device.connection_type == 'wired':
-        send_coa_disconnect(mac_address)
+    was_wired = (device.connection_type == 'wired')
 
     close_ownership(mac_address, commit=False)
 
@@ -259,6 +258,11 @@ def delete_device(device_id):
 
     central_client.queue_device_unregistered(mac_address)
     db.session.commit()
+
+    if was_wired:
+        send_coa_disconnect(mac_address)
+        _replug_switch_port_for_mac(mac_address)
+
     cleanup_orphan_hijack_rules()
 
     flash(f'Device {mac_address} has been unregistered', 'success')
