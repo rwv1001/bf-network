@@ -721,11 +721,341 @@ def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
     }
 
 
+DATA_USAGE_GRANULARITIES = {
+    'hourly':  {'label': 'Hourly (24h)',  'trunc': 'hour',  'hours': 24},
+    'daily':   {'label': 'Daily (30d)',   'trunc': 'day',   'days': 30},
+    'weekly':  {'label': 'Weekly (12w)',  'trunc': 'week',  'weeks': 12},
+    'monthly': {'label': 'Monthly (12m)', 'trunc': 'month', 'months': 12},
+    'yearly':  {'label': 'Yearly (5y)',   'trunc': 'year',  'years': 5},
+}
+
+_USER_SERIES_COLORS = [
+    '#2563eb',  # blue
+    '#10b981',  # emerald
+    '#8b5cf6',  # violet
+    '#ec4899',  # pink
+    '#06b6d4',  # cyan
+    '#14b8a6',  # teal
+    '#6366f1',  # indigo
+]
+_OTHER_USERS_COLOR = '#94a3b8'   # slate
+_UNTRACKED_COLOR = '#f59e0b'     # amber (VLAN 3 / bypass / unattributed)
+
+
+def _bucket_sequence(granularity: str, now_utc: datetime):
+    """Return ordered list of naive-UTC bucket start datetimes for the granularity."""
+    if granularity == 'hourly':
+        end = now_utc.replace(minute=0, second=0, microsecond=0)
+        return [end - timedelta(hours=i) for i in range(23, -1, -1)]
+    if granularity == 'daily':
+        end = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        return [end - timedelta(days=i) for i in range(29, -1, -1)]
+    if granularity == 'weekly':
+        # PostgreSQL DATE_TRUNC('week', ...) starts on Monday
+        monday = (now_utc - timedelta(days=now_utc.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return [monday - timedelta(weeks=i) for i in range(11, -1, -1)]
+    if granularity == 'monthly':
+        y, m = now_utc.year, now_utc.month
+        buckets = []
+        for i in range(11, -1, -1):
+            total_m = (y * 12 + (m - 1)) - i
+            buckets.append(datetime(total_m // 12, (total_m % 12) + 1, 1))
+        return buckets
+    if granularity == 'yearly':
+        return [datetime(now_utc.year - i, 1, 1) for i in range(4, -1, -1)]
+    return _bucket_sequence('daily', now_utc)
+
+
+def _format_bucket_label(dt: datetime, granularity: str):
+    """Return (short_axis_label, full_tooltip_label) for a time bucket."""
+    if granularity == 'hourly':
+        return dt.strftime('%H:%M'), dt.strftime('%Y-%m-%d %H:00 UTC')
+    if granularity == 'daily':
+        return dt.strftime('%b %d'), dt.strftime('%Y-%m-%d (UTC)')
+    if granularity == 'weekly':
+        end = dt + timedelta(days=6)
+        return dt.strftime('%b %d'), f"Week of {dt.strftime('%Y-%m-%d')} – {end.strftime('%Y-%m-%d')}"
+    if granularity == 'monthly':
+        return dt.strftime('%b %y'), dt.strftime('%B %Y')
+    return dt.strftime('%Y'), dt.strftime('%Y')
+
+
+def build_stacked_usage_chart(rows, granularity: str, now_utc: datetime, max_named_users: int = 7) -> dict:
+    """Pure builder converting aggregated (bucket, user_id, email, name, up, down) rows
+    into a contiguous stacked bar chart payload broken down by top users + untracked traffic."""
+    if granularity not in DATA_USAGE_GRANULARITIES:
+        granularity = 'daily'
+    buckets_dt = _bucket_sequence(granularity, now_utc)
+    bucket_index = {dt: i for i, dt in enumerate(buckets_dt)}
+
+    # Sum totals per tracked user across the window to pick top named users
+    tracked_totals = {}
+    tracked_meta = {}
+    for r in rows:
+        uid = int(r['user_id'] or 0)
+        if uid <= 0:
+            continue
+        email = r['user_email'] or ''
+        name = (r['user_name'] or '').strip() or email or f'User {uid}'
+        ukey = f'u:{uid}'
+        tot = int(r['upload_bytes'] or 0) + int(r['download_bytes'] or 0)
+        tracked_totals[ukey] = tracked_totals.get(ukey, 0) + tot
+        if ukey not in tracked_meta:
+            tracked_meta[ukey] = {'key': ukey, 'label': name, 'email': email}
+
+    top_keys = [
+        k for k, _ in sorted(tracked_totals.items(), key=lambda kv: kv[1], reverse=True)[:max_named_users]
+    ]
+    top_set = set(top_keys)
+
+    series_totals = {}
+    bucket_maps = [{} for _ in buckets_dt]
+
+    has_other = False
+    has_untracked = False
+
+    for r in rows:
+        dt = r['bucket']
+        if isinstance(dt, datetime):
+            dt = dt.replace(tzinfo=None)
+        idx = bucket_index.get(dt)
+        if idx is None:
+            continue
+        uid = int(r['user_id'] or 0)
+        up = int(r['upload_bytes'] or 0)
+        down = int(r['download_bytes'] or 0)
+        tot = up + down
+        if tot <= 0:
+            continue
+
+        if uid <= 0:
+            skey = 'untracked'
+            has_untracked = True
+        else:
+            ukey = f'u:{uid}'
+            if ukey in top_set:
+                skey = ukey
+            else:
+                skey = 'other'
+                has_other = True
+
+        seg = bucket_maps[idx].get(skey)
+        if seg is None:
+            bucket_maps[idx][skey] = {'up': up, 'down': down, 'total': tot}
+        else:
+            seg['up'] += up
+            seg['down'] += down
+            seg['total'] += tot
+
+        st = series_totals.get(skey)
+        if st is None:
+            series_totals[skey] = {'up': up, 'down': down, 'total': tot}
+        else:
+            st['up'] += up
+            st['down'] += down
+            st['total'] += tot
+
+    series = []
+    for i, ukey in enumerate(top_keys):
+        st = series_totals.get(ukey, {'up': 0, 'down': 0, 'total': 0})
+        if st['total'] <= 0:
+            continue
+        meta = tracked_meta[ukey]
+        series.append({
+            'key': ukey,
+            'label': meta['label'],
+            'email': meta['email'],
+            'color': _USER_SERIES_COLORS[i % len(_USER_SERIES_COLORS)],
+            'upload_bytes': st['up'],
+            'download_bytes': st['down'],
+            'total_bytes': st['total'],
+        })
+    if has_other:
+        st = series_totals.get('other', {'up': 0, 'down': 0, 'total': 0})
+        series.append({
+            'key': 'other',
+            'label': 'Other Tracked Users',
+            'email': '',
+            'color': _OTHER_USERS_COLOR,
+            'upload_bytes': st['up'],
+            'download_bytes': st['down'],
+            'total_bytes': st['total'],
+        })
+    if has_untracked:
+        st = series_totals.get('untracked', {'up': 0, 'down': 0, 'total': 0})
+        series.append({
+            'key': 'untracked',
+            'label': 'Untracked / Bypass (VLAN 3, etc.)',
+            'email': '',
+            'color': _UNTRACKED_COLOR,
+            'upload_bytes': st['up'],
+            'download_bytes': st['down'],
+            'total_bytes': st['total'],
+        })
+
+    buckets = []
+    for dt, segs in zip(buckets_dt, bucket_maps):
+        short_lbl, full_lbl = _format_bucket_label(dt, granularity)
+        t_up = sum(v['up'] for v in segs.values())
+        t_down = sum(v['down'] for v in segs.values())
+        buckets.append({
+            'label': short_lbl,
+            'full_label': full_lbl,
+            'segments': segs,
+            'total_up': t_up,
+            'total_down': t_down,
+            'total': t_up + t_down,
+        })
+
+    return {
+        'granularity': granularity,
+        'granularity_label': DATA_USAGE_GRANULARITIES[granularity]['label'],
+        'series': series,
+        'buckets': buckets,
+    }
+
+
+def refresh_data_usage_hourly(hours_back=3) -> None:
+    """Roll up metered nat_sessions into data_usage_hourly for fast historical charts.
+
+    hours_back=None backfills all metered nat_sessions currently in the table.
+    """
+    from sqlalchemy import text
+
+    excluded = sorted(_pi_self_ips() | _infra_ips())
+    if hours_back is None:
+        where_time = ""
+        delete_sql = "DELETE FROM data_usage_hourly WHERE bucket_hour >= (SELECT MIN(DATE_TRUNC('hour', session_start)) FROM nat_sessions WHERE bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)"
+        params = {'excluded': excluded}
+    else:
+        cutoff = (datetime.utcnow() - timedelta(hours=int(hours_back))).replace(minute=0, second=0, microsecond=0)
+        where_time = "AND session_start >= :cutoff"
+        delete_sql = "DELETE FROM data_usage_hourly WHERE bucket_hour >= :cutoff"
+        params = {'cutoff': cutoff, 'excluded': excluded}
+
+    db.session.execute(text(delete_sql), params)
+    db.session.execute(
+        text(f"""
+            WITH dev_hour AS (
+                SELECT
+                    DATE_TRUNC('hour', session_start) AS bucket_hour,
+                    COALESCE(src_mac, host(src_ip)) AS device_key,
+                    MAX(src_mac) AS mac_address,
+                    MAX(host(src_ip)) AS last_ip,
+                    COUNT(*)::bigint AS sessions,
+                    COALESCE(SUM(COALESCE(bytes_sent, 0)), 0)::bigint AS upload_bytes,
+                    COALESCE(SUM(COALESCE(bytes_received, 0)), 0)::bigint AS download_bytes
+                FROM nat_sessions
+                WHERE (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+                  {where_time}
+                  AND NOT (host(src_ip) = ANY(:excluded))
+                GROUP BY 1, 2
+            ),
+            resolved AS (
+                SELECT
+                    dh.*,
+                    COALESCE(dh.mac_address, il.mac_address) AS resolved_mac
+                FROM dev_hour dh
+                LEFT JOIN LATERAL (
+                    SELECT mac_address
+                    FROM ip_leases
+                    WHERE ip_address = dh.last_ip
+                    ORDER BY lease_start DESC
+                    LIMIT 1
+                ) il ON dh.mac_address IS NULL
+            ),
+            with_user AS (
+                SELECT
+                    r.bucket_hour,
+                    COALESCE(u.id, 0) AS user_id,
+                    COALESCE(u.email, '') AS user_email,
+                    TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) AS user_name,
+                    r.upload_bytes,
+                    r.download_bytes,
+                    r.sessions
+                FROM resolved r
+                LEFT JOIN LATERAL (
+                    SELECT user_id
+                    FROM device_ownership
+                    WHERE mac_address = r.resolved_mac
+                    ORDER BY (end_datetime IS NULL) DESC, start_datetime DESC
+                    LIMIT 1
+                ) do_cur ON r.resolved_mac IS NOT NULL
+                LEFT JOIN users u ON u.id = do_cur.user_id
+            )
+            INSERT INTO data_usage_hourly
+                (bucket_hour, user_id, user_email, user_name, upload_bytes, download_bytes, sessions)
+            SELECT
+                bucket_hour,
+                user_id,
+                user_email,
+                MAX(user_name) AS user_name,
+                SUM(upload_bytes)::bigint,
+                SUM(download_bytes)::bigint,
+                SUM(sessions)::bigint
+            FROM with_user
+            GROUP BY bucket_hour, user_id, user_email
+            ON CONFLICT (bucket_hour, user_id, user_email) DO UPDATE SET
+                user_name = EXCLUDED.user_name,
+                upload_bytes = EXCLUDED.upload_bytes,
+                download_bytes = EXCLUDED.download_bytes,
+                sessions = EXCLUDED.sessions
+        """),
+        params,
+    )
+    db.session.commit()
+
+
+def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7) -> dict:
+    """Refresh recent hourly rollups and build stacked bar chart data for granularity."""
+    from sqlalchemy import text
+
+    if granularity not in DATA_USAGE_GRANULARITIES:
+        granularity = 'daily'
+
+    has_any = db.session.execute(text("SELECT 1 FROM data_usage_hourly LIMIT 1")).first()
+    try:
+        refresh_data_usage_hourly(hours_back=None if has_any is None else 3)
+    except Exception as exc:
+        db.session.rollback()
+        logger.warning("data_usage_hourly refresh failed: %s", exc)
+
+    now_utc = datetime.utcnow()
+    buckets_dt = _bucket_sequence(granularity, now_utc)
+    start_dt = buckets_dt[0]
+    trunc = DATA_USAGE_GRANULARITIES[granularity]['trunc']
+
+    rows = db.session.execute(
+        text(f"""
+            SELECT
+                DATE_TRUNC('{trunc}', bucket_hour) AS bucket,
+                user_id,
+                user_email,
+                MAX(user_name) AS user_name,
+                COALESCE(SUM(upload_bytes), 0)::bigint AS upload_bytes,
+                COALESCE(SUM(download_bytes), 0)::bigint AS download_bytes
+            FROM data_usage_hourly
+            WHERE bucket_hour >= :start_dt
+            GROUP BY 1, 2, 3
+            ORDER BY 1 ASC
+        """),
+        {'start_dt': start_dt},
+    ).mappings().all()
+
+    return build_stacked_usage_chart(rows, granularity, now_utc, max_named_users=max_named_users)
+
+
 @traffic_bp.route('/data-usage', methods=['GET', 'POST'])
 @login_required
 @permission_required('view_traffic')
 def data_usage():
-    """Monthly upload/download data usage, highest users, and threshold alert config."""
+    """Monthly upload/download data usage, highest users, stacked charts, and threshold alerts."""
+    granularity = (request.args.get('granularity') or 'daily').strip().lower()
+    if granularity not in DATA_USAGE_GRANULARITIES:
+        granularity = 'daily'
+
     if request.method == 'POST':
         enabled = bool(request.form.get('alert_enabled'))
         raw_threshold = (request.form.get('threshold_gb') or '').strip()
@@ -736,14 +1066,14 @@ def data_usage():
                 raise ValueError('Threshold must be non-negative')
         except ValueError:
             flash('Please enter a valid non-negative number for the monthly threshold (GB).', 'error')
-            return redirect(url_for('admin.traffic.data_usage'))
+            return redirect(url_for('admin.traffic.data_usage', granularity=granularity))
         try:
             cooldown_hours = float(raw_cooldown) if raw_cooldown else 24.0
             if cooldown_hours < 1:
                 raise ValueError('Cooldown must be at least 1 hour')
         except ValueError:
             flash('Alert cooldown must be at least 1 hour.', 'error')
-            return redirect(url_for('admin.traffic.data_usage'))
+            return redirect(url_for('admin.traffic.data_usage', granularity=granularity))
 
         _set_setting_value('data_usage_alert_enabled', 'true' if enabled else 'false')
         _set_setting_value('data_usage_threshold_gb', f'{threshold_gb:g}')
@@ -752,7 +1082,11 @@ def data_usage():
             _set_setting_value('data_usage_last_alert_ts', '')
         db.session.commit()
         flash('Data usage alert settings saved.', 'success')
-        return redirect(url_for('admin.traffic.data_usage', days=request.args.get('days', 30)))
+        return redirect(url_for(
+            'admin.traffic.data_usage',
+            days=request.args.get('days', 30),
+            granularity=granularity,
+        ))
 
     try:
         days = int(request.args.get('days', 30))
@@ -765,6 +1099,7 @@ def data_usage():
     # Threshold is always evaluated against rolling 30-day usage
     monthly_summary = summary if days == 30 else query_data_usage_summary(days=30, top_limit=5)
     alert_cfg = get_data_usage_alert_config()
+    chart_data = query_data_usage_chart(granularity=granularity, max_named_users=7)
 
     threshold_pct = None
     if alert_cfg['threshold_gb'] > 0:
@@ -776,5 +1111,8 @@ def data_usage():
         monthly_summary=monthly_summary,
         alert_cfg=alert_cfg,
         threshold_pct=threshold_pct,
+        chart_data=chart_data,
+        granularities=DATA_USAGE_GRANULARITIES,
+        granularity=granularity,
         format_bytes=format_bytes,
     )

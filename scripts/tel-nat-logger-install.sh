@@ -16,6 +16,7 @@ PORTAL_IP="${NETWORK_WORD}.${MANAGEMENT_VLAN}.${PORTAL_IP_BYTE}"
 # These still need to be provided (user VLAN range for logging)
 USER_VLAN_MIN="${USER_VLAN_MIN:?USER_VLAN_MIN is required}"
 USER_VLAN_MAX="${USER_VLAN_MAX:?USER_VLAN_MAX is required}"
+EXTRA_RANGES="${EXTRA_RANGES:-}"
 
 echo "=== Teltonika NAT Logger Installation ==="
 echo "Using portal IP: ${PORTAL_IP}"
@@ -32,6 +33,7 @@ SYSLOG_TAG="NAT-Logger"
 REMOTE_SYSLOG="192.168.99.4"
 USER_VLAN_MIN="192.168.2.0"
 USER_VLAN_MAX="192.168.95.255"
+EXTRA_RANGES="__EXTRA_RANGES__"
 INTERVAL=5
 # Re-log ALL current connections every HEARTBEAT_POLLS polls to keep sessions alive.
 # Must be < SESSION_GAP_SECONDS/INTERVAL (60s/5s=12) so the parser extends the existing
@@ -50,8 +52,27 @@ while true; do
 
     # Read all TCP/UDP entries where the source IP is in the user VLAN range.
     # Output sorted lines of "src_ip:sport:dst_ip:dport|pkts|bsent|brecv".
-    awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
-    function ip2i(a,   p) { split(a,p,"."); return ((p[1]*256+p[2])*256+p[3])*256+p[4] }
+    awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" -v extra="$EXTRA_RANGES" '
+    function ip2i(a,   p) { if (split(a,p,".")!=4) return -1; return ((p[1]*256+p[2])*256+p[3])*256+p[4] }
+    BEGIN {
+        min_i = ip2i(min); max_i = ip2i(max); extra_n = 0
+        if (extra != "") {
+            m = split(extra, parts, ",")
+            for (k=1; k<=m; k++) {
+                if (split(parts[k], ab, "-") == 2) {
+                    s = ip2i(ab[1]); e = ip2i(ab[2])
+                    if (s >= 0 && e >= s) { extra_n++; emin[extra_n]=s; emax[extra_n]=e }
+                }
+            }
+        }
+    }
+    function in_range(ip,   n, k) {
+        n = ip2i(ip)
+        if (n < 0) return 0
+        if (n >= min_i && n <= max_i) return 1
+        for (k=1; k<=extra_n; k++) if (n >= emin[k] && n <= emax[k]) return 1
+        return 0
+    }
     ($3 == "tcp" || $3 == "udp") {
         src=""; dst=""; sport=""; dport=""; po=""; pr=""; bo=""; br=""; np=0; nb=0
         for (i = 1; i <= NF; i++) {
@@ -62,7 +83,7 @@ while true; do
             if ($i ~ /^packets=/) { np++; split($i,a,"="); if (np==1) po=a[2]; else if (np==2) pr=a[2] }
             if ($i ~ /^bytes=/) { nb++; split($i,a,"="); if (nb==1) bo=a[2]; else if (nb==2) br=a[2] }
         }
-        if (src != "" && ip2i(src) >= ip2i(min) && ip2i(src) <= ip2i(max)) {
+        if (src != "" && in_range(src)) {
             pk = (np>=2 && po ~ /^[0-9]+$/ && pr ~ /^[0-9]+$/) ? sprintf("%.0f", po+pr) : "-"
             bs = (nb>=2 && bo ~ /^[0-9]+$/) ? bo : "-"
             brv = (nb>=2 && br ~ /^[0-9]+$/) ? br : "-"
@@ -117,6 +138,7 @@ sed -i \
     -e "s|REMOTE_SYSLOG=\"192.168.99.4\"|REMOTE_SYSLOG=\"${PORTAL_IP}\"|" \
     -e "s|USER_VLAN_MIN=\"192.168.2.0\"|USER_VLAN_MIN=\"${USER_VLAN_MIN}\"|" \
     -e "s|USER_VLAN_MAX=\"192.168.95.255\"|USER_VLAN_MAX=\"${USER_VLAN_MAX}\"|" \
+    -e "s|__EXTRA_RANGES__|${EXTRA_RANGES}|" \
     /etc/nat_logger.sh
 
 chmod +x /etc/nat_logger.sh

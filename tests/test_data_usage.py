@@ -129,6 +129,51 @@ class ViewTrafficPermissionWiringTests(TestCase):
         init_sql = (ROOT / 'captive-portal/init-db.sql').read_text(encoding='utf-8')
         self.assertIn('bytes_sent BIGINT', init_sql)
         self.assertIn('bytes_received BIGINT', init_sql)
+        self.assertIn('CREATE TABLE IF NOT EXISTS data_usage_hourly', init_sql)
+
+
+class StackedChartBuilderTests(TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        self.b = load_names(
+            TRAFFIC,
+            {
+                'DATA_USAGE_GRANULARITIES',
+                '_USER_SERIES_COLORS',
+                '_OTHER_USERS_COLOR',
+                '_UNTRACKED_COLOR',
+                '_bucket_sequence',
+                '_format_bucket_label',
+                'build_stacked_usage_chart',
+            },
+            {'datetime': datetime, 'timedelta': timedelta},
+        )
+        self.build = self.b['build_stacked_usage_chart']
+
+    def test_all_granularities_produce_expected_bucket_counts(self):
+        now = datetime(2026, 12, 18, 8, 30, 0)
+        expected = {'hourly': 24, 'daily': 30, 'weekly': 12, 'monthly': 12, 'yearly': 5}
+        for gran, count in expected.items():
+            chart = self.build([], gran, now)
+            self.assertEqual(chart['granularity'], gran)
+            self.assertEqual(len(chart['buckets']), count)
+
+    def test_stacks_top_users_other_and_untracked_separately(self):
+        now = datetime(2026, 12, 18, 8, 30, 0)
+        bucket = datetime(2026, 12, 18, 0, 0, 0)
+        rows = [
+            {'bucket': bucket, 'user_id': 1, 'user_email': 'a@op.org', 'user_name': 'Alice', 'upload_bytes': 100, 'download_bytes': 900},
+            {'bucket': bucket, 'user_id': 2, 'user_email': 'b@op.org', 'user_name': 'Bob', 'upload_bytes': 50, 'download_bytes': 450},
+            {'bucket': bucket, 'user_id': 3, 'user_email': 'c@op.org', 'user_name': 'Carol', 'upload_bytes': 20, 'download_bytes': 80},
+            {'bucket': bucket, 'user_id': 0, 'user_email': '', 'user_name': '', 'upload_bytes': 300, 'download_bytes': 1700},
+        ]
+        chart = self.build(rows, 'daily', now, max_named_users=2)
+        keys = [s['key'] for s in chart['series']]
+        self.assertEqual(keys, ['u:1', 'u:2', 'other', 'untracked'])
+        today_bar = chart['buckets'][-1]
+        self.assertEqual(today_bar['total'], 3600)
+        self.assertEqual(today_bar['segments']['untracked']['total'], 2000)
+        self.assertEqual(today_bar['segments']['other']['total'], 100)
 
 
 if __name__ == '__main__':

@@ -3,7 +3,8 @@
 {% block title %}Data Usage{% endblock %}
 {% block header %}Data Usage{% endblock %}
 
-{% block extra_styles %}
+{% block extra_head %}
+<style>
 .usage-cards {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -155,14 +156,100 @@
     font-size: 13px;
     margin-bottom: 18px;
 }
+.chart-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+.chart-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+.chart-btn {
+    padding: 5px 11px;
+    border-radius: 5px;
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    color: #334155;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    line-height: 1.4;
+    display: inline-block;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.chart-btn:hover {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+}
+.chart-btn.active,
+.chart-btn.active:hover {
+    background: #667eea;
+    border-color: #667eea;
+    color: #fff;
+}
+.chart-wrap {
+    position: relative;
+    width: 100%;
+    overflow-x: auto;
+}
+.chart-svg {
+    width: 100%;
+    min-width: 560px;
+    height: 300px;
+    display: block;
+}
+.chart-tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.95);
+    color: #f8fafc;
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    display: none;
+    z-index: 20;
+    min-width: 210px;
+    max-width: 310px;
+}
+.chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid #e2e8f0;
+    font-size: 12px;
+    color: #334155;
+}
+.legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.legend-swatch {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+</style>
 {% endblock %}
 
 {% block content %}
 <div class="period-tabs">
-    <span style="font-size: 13px; color: #64748b; font-weight: 600;">Window:</span>
-    <a href="{{ url_for('admin.traffic.data_usage', days=7) }}" class="period-tab {% if summary.days == 7 %}active{% endif %}">Last 7 Days</a>
-    <a href="{{ url_for('admin.traffic.data_usage', days=30) }}" class="period-tab {% if summary.days == 30 %}active{% endif %}">Last 30 Days (Month)</a>
-    <a href="{{ url_for('admin.traffic.data_usage', days=90) }}" class="period-tab {% if summary.days == 90 %}active{% endif %}">Last 90 Days</a>
+    <span style="font-size: 13px; color: #64748b; font-weight: 600;">Summary Window:</span>
+    <a href="{{ url_for('admin.traffic.data_usage', days=7, granularity=granularity) }}" class="period-tab {% if summary.days == 7 %}active{% endif %}">Last 7 Days</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=30, granularity=granularity) }}" class="period-tab {% if summary.days == 30 %}active{% endif %}">Last 30 Days (Month)</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=90, granularity=granularity) }}" class="period-tab {% if summary.days == 90 %}active{% endif %}">Last 90 Days</a>
 </div>
 
 {% if summary.total_sessions > 0 and summary.metered_sessions < summary.total_sessions %}
@@ -214,6 +301,27 @@
 </div>
 
 <div class="panel">
+    <div class="chart-header">
+        <h2 style="margin: 0;">Data Usage Over Time by User &amp; Untracked Traffic</h2>
+        <div class="chart-controls">
+            {% for gkey, ginfo in granularities.items() %}
+            <a href="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=gkey) }}"
+               class="chart-btn {% if granularity == gkey %}active{% endif %}">{{ ginfo.label }}</a>
+            {% endfor %}
+            <span style="color: #cbd5e1; margin: 0 2px;">|</span>
+            <button type="button" class="chart-btn active" data-metric="total" onclick="setUsageMetric('total', this)">Total</button>
+            <button type="button" class="chart-btn" data-metric="down" onclick="setUsageMetric('down', this)">Download</button>
+            <button type="button" class="chart-btn" data-metric="up" onclick="setUsageMetric('up', this)">Upload</button>
+        </div>
+    </div>
+    <div class="chart-wrap" id="usageChartWrap">
+        <svg id="usageChartSvg" class="chart-svg" viewBox="0 0 920 300" preserveAspectRatio="none"></svg>
+        <div id="usageChartTooltip" class="chart-tooltip"></div>
+    </div>
+    <div id="usageChartLegend" class="chart-legend"></div>
+</div>
+
+<div class="panel">
     <h2>Monthly Usage Threshold Alert</h2>
     <p style="font-size: 13px; color: #475569; margin: 0;">
         Send an email to all admins with <strong>View Traffic &amp; Data Usage</strong> permission whenever rolling 30-day combined usage (upload + download) exceeds the threshold below.
@@ -231,7 +339,7 @@
     </div>
     {% endif %}
 
-    <form method="POST" action="{{ url_for('admin.traffic.data_usage', days=summary.days) }}">
+    <form method="POST" action="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=granularity) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="alert-form-grid">
             <div class="field">
@@ -380,4 +488,181 @@
     <p style="color: #64748b; font-size: 13px;">No daily usage data available for this period.</p>
     {% endif %}
 </div>
+
+<script>
+(function() {
+    const CHART_DATA = {{ chart_data|tojson }};
+    let currentMetric = 'total';
+
+    function fmtBytes(n) {
+        let v = Number(n || 0);
+        if (v < 0) v = 0;
+        const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) {
+            v /= 1024;
+            i++;
+        }
+        return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(2)} ${units[i]}`;
+    }
+
+    function escHtml(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function bucketMetricValue(bucket, metric) {
+        if (metric === 'down') return bucket.total_down || 0;
+        if (metric === 'up') return bucket.total_up || 0;
+        return bucket.total || 0;
+    }
+
+    function segMetricValue(seg, metric) {
+        if (!seg) return 0;
+        if (metric === 'down') return seg.down || 0;
+        if (metric === 'up') return seg.up || 0;
+        return seg.total || 0;
+    }
+
+    function seriesMetricTotal(s, metric) {
+        if (metric === 'down') return s.download_bytes || 0;
+        if (metric === 'up') return s.upload_bytes || 0;
+        return s.total_bytes || 0;
+    }
+
+    function renderLegend(metric) {
+        const legend = document.getElementById('usageChartLegend');
+        if (!legend) return;
+        if (!CHART_DATA.series || CHART_DATA.series.length === 0) {
+            legend.innerHTML = '<span style="color:#64748b;">No metered data recorded in this period yet.</span>';
+            return;
+        }
+        legend.innerHTML = CHART_DATA.series.map(s => (
+            `<span class="legend-item">` +
+            `<span class="legend-swatch" style="background:${s.color};"></span>` +
+            `<span><strong>${escHtml(s.label)}</strong> (${fmtBytes(seriesMetricTotal(s, metric))})</span>` +
+            `</span>`
+        )).join('');
+    }
+
+    function renderChart(metric) {
+        const svg = document.getElementById('usageChartSvg');
+        const tooltip = document.getElementById('usageChartTooltip');
+        const wrap = document.getElementById('usageChartWrap');
+        if (!svg) return;
+
+        const W = 920, H = 300;
+        const padL = 72, padR = 16, padT = 16, padB = 42;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const buckets = CHART_DATA.buckets || [];
+        const series = CHART_DATA.series || [];
+
+        let maxVal = 0;
+        for (const b of buckets) {
+            const v = bucketMetricValue(b, metric);
+            if (v > maxVal) maxVal = v;
+        }
+        if (maxVal <= 0) maxVal = 1024;
+
+        const parts = [];
+        // Horizontal gridlines & Y-axis labels
+        const ticks = 4;
+        for (let t = 0; t <= ticks; t++) {
+            const frac = t / ticks;
+            const y = padT + plotH * (1 - frac);
+            const val = maxVal * frac;
+            parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`);
+            parts.push(`<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b">${escHtml(fmtBytes(val))}</text>`);
+        }
+
+        const n = buckets.length || 1;
+        const slotW = plotW / n;
+        const barW = Math.max(6, Math.min(44, slotW * 0.72));
+        const labelStep = n > 20 ? 3 : (n > 14 ? 2 : 1);
+
+        buckets.forEach((b, idx) => {
+            const cx = padL + idx * slotW + slotW / 2;
+            const x = cx - barW / 2;
+            let yCur = padT + plotH;
+
+            for (const s of series) {
+                const v = segMetricValue(b.segments && b.segments[s.key], metric);
+                if (v <= 0) continue;
+                const h = Math.max(1.5, (v / maxVal) * plotH);
+                yCur -= h;
+                parts.push(
+                    `<rect x="${x.toFixed(1)}" y="${yCur.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${s.color}" rx="1"/>`
+                );
+            }
+
+            // Invisible full-slot hover target
+            parts.push(
+                `<rect class="bar-hit" data-idx="${idx}" x="${(padL + idx * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" style="cursor:pointer;"/>`
+            );
+
+            if (idx % labelStep === 0 || idx === n - 1) {
+                parts.push(
+                    `<text x="${cx.toFixed(1)}" y="${H - 14}" text-anchor="middle" font-size="11" fill="#475569">${escHtml(b.label)}</text>`
+                );
+            }
+        });
+
+        svg.innerHTML = parts.join('');
+        renderLegend(metric);
+
+        svg.querySelectorAll('.bar-hit').forEach(el => {
+            el.addEventListener('mouseenter', (ev) => {
+                const idx = Number(el.getAttribute('data-idx'));
+                const b = buckets[idx];
+                if (!b || !tooltip) return;
+                const totalV = bucketMetricValue(b, metric);
+                const rows = [];
+                for (const s of series) {
+                    const seg = b.segments && b.segments[s.key];
+                    const v = segMetricValue(seg, metric);
+                    if (v > 0) {
+                        rows.push(
+                            `<div style="display:flex;justify-content:space-between;gap:12px;">` +
+                            `<span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${s.color};margin-right:5px;"></span>${escHtml(s.label)}</span>` +
+                            `<strong>${fmtBytes(v)}</strong></div>`
+                        );
+                    }
+                }
+                tooltip.innerHTML =
+                    `<div style="font-weight:700;margin-bottom:4px;border-bottom:1px solid rgba(255,255,255,0.15);padding-bottom:4px;">${escHtml(b.full_label)}</div>` +
+                    `<div style="margin-bottom:4px;">Total: <strong>${fmtBytes(totalV)}</strong> ` +
+                    `<span style="color:#94a3b8;">(Down ${fmtBytes(b.total_down)} / Up ${fmtBytes(b.total_up)})</span></div>` +
+                    (rows.length ? rows.join('') : '<div style="color:#94a3b8;">No usage</div>');
+                tooltip.style.display = 'block';
+            });
+            el.addEventListener('mousemove', (ev) => {
+                if (!tooltip || !wrap) return;
+                const rect = wrap.getBoundingClientRect();
+                let left = ev.clientX - rect.left + 14;
+                let top = ev.clientY - rect.top + 10;
+                if (left + tooltip.offsetWidth > rect.width - 8) {
+                    left = Math.max(8, ev.clientX - rect.left - tooltip.offsetWidth - 14);
+                }
+                if (top + tooltip.offsetHeight > rect.height - 8) {
+                    top = Math.max(8, rect.height - tooltip.offsetHeight - 8);
+                }
+                tooltip.style.left = left + 'px';
+                tooltip.style.top = top + 'px';
+            });
+            el.addEventListener('mouseleave', () => {
+                if (tooltip) tooltip.style.display = 'none';
+            });
+        });
+    }
+
+    window.setUsageMetric = function(metric, btn) {
+        currentMetric = metric;
+        document.querySelectorAll('[data-metric]').forEach(b => b.classList.remove('active'));
+        if (btn) btn.classList.add('active');
+        renderChart(metric);
+    };
+
+    renderChart(currentMetric);
+})();
+</script>
 {% endblock %}

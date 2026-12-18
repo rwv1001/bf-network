@@ -669,6 +669,30 @@ class NATParser:
         except Exception as e:
             logger.error(f"Failed to check {name} logger status: {e}")
 
+    def _extra_ranges_env(self) -> str:
+        """Build comma-separated min-max IP ranges for ISP router LAN subnets (e.g. VLAN 3 bypass)."""
+        import ipaddress
+        ranges = []
+        seen = set()
+        try:
+            with self.db_conn.cursor() as cur:
+                cur.execute("SELECT subnet FROM isp_routers WHERE subnet IS NOT NULL AND subnet != ''")
+                subnets = [row[0] for row in cur.fetchall()]
+        except Exception:
+            subnets = [r.get('subnet') for r in self.cached_routers if r.get('subnet')]
+        for raw in subnets:
+            try:
+                net = ipaddress.ip_network(raw.strip(), strict=False)
+                if net.version != 4:
+                    continue
+                pair = f"{net.network_address}-{net.broadcast_address}"
+                if pair not in seen:
+                    seen.add(pair)
+                    ranges.append(pair)
+            except ValueError:
+                continue
+        return ",".join(ranges)
+
     def _reinstall_udm_router(self, router: dict):
         """Reinstall NAT logger on a UDM router."""
         rid = router['id']
@@ -693,9 +717,11 @@ class NATParser:
             if result.returncode != 0:
                 logger.error(f"SCP to {name} failed: {result.stderr.decode()}")
                 return
+            extra_ranges = self._extra_ranges_env()
             env_prefix = (f"PORTAL_IP='{PORTAL_IP}' "
                           f"USER_VLAN_MIN='{USER_VLAN_MIN}' "
-                          f"USER_VLAN_MAX='{USER_VLAN_MAX}'")
+                          f"USER_VLAN_MAX='{USER_VLAN_MAX}' "
+                          f"EXTRA_RANGES='{extra_ranges}'")
             result = subprocess.run([
                 "ssh", "-i", UDM_SSH_KEY,
                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
@@ -762,9 +788,11 @@ class NATParser:
             if result.returncode != 0:
                 logger.error(f"SCP to {name} failed: {result.stderr.decode()}")
                 return
+            extra_ranges = self._extra_ranges_env()
             env_prefix = (f"PORTAL_IP='{PORTAL_IP}' "
                           f"USER_VLAN_MIN='{USER_VLAN_MIN}' "
-                          f"USER_VLAN_MAX='{USER_VLAN_MAX}'")
+                          f"USER_VLAN_MAX='{USER_VLAN_MAX}' "
+                          f"EXTRA_RANGES='{extra_ranges}'")
             result = subprocess.run([
                 "ssh", "-i", ROUTER_SSH_KEY,
                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
@@ -829,10 +857,12 @@ class NATParser:
             if result.returncode != 0:
                 logger.error("SCP to %s failed: %s", name, result.stderr.decode())
                 return
+            extra_ranges = self._extra_ranges_env()
             env_prefix = (
                 f"PORTAL_IP='{PORTAL_IP}' "
                 f"USER_VLAN_MIN='{USER_VLAN_MIN}' "
-                f"USER_VLAN_MAX='{USER_VLAN_MAX}'"
+                f"USER_VLAN_MAX='{USER_VLAN_MAX}' "
+                f"EXTRA_RANGES='{extra_ranges}'"
             )
             # OPNsense root uses opnsense-shell/csh, which rejects VAR=val cmd syntax.
             result = subprocess.run([

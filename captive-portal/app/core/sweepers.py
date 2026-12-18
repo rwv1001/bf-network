@@ -1072,6 +1072,7 @@ def _sweep_data_usage_threshold(app) -> None:
                     format_bytes,
                     get_data_usage_alert_config,
                     query_data_usage_summary,
+                    refresh_data_usage_hourly,
                 )
                 from email_service import notify_traffic_admins_data_usage_threshold
 
@@ -1081,6 +1082,12 @@ def _sweep_data_usage_threshold(app) -> None:
                     ).scalar()
                     if not lock_ok:
                         continue
+
+                    try:
+                        refresh_data_usage_hourly(hours_back=3)
+                    except Exception as exc:
+                        db.session.rollback()
+                        logger.warning("Hourly data usage rollup failed: %s", exc)
 
                     cfg = get_data_usage_alert_config()
                     if cfg['enabled'] and cfg['threshold_gb'] > 0:

@@ -6,6 +6,7 @@ set -e
 PORTAL_IP="${PORTAL_IP:?PORTAL_IP required}"
 USER_VLAN_MIN="${USER_VLAN_MIN:?USER_VLAN_MIN is required}"
 USER_VLAN_MAX="${USER_VLAN_MAX:?USER_VLAN_MAX is required}"
+EXTRA_RANGES="${EXTRA_RANGES:-}"
 
 echo "=== OPNsense NAT Logger Installation ==="
 
@@ -18,6 +19,7 @@ SYSLOG_TAG="NAT-Logger"
 REMOTE_SYSLOG="__PORTAL_IP__"
 USER_VLAN_MIN="__USER_VLAN_MIN__"
 USER_VLAN_MAX="__USER_VLAN_MAX__"
+EXTRA_RANGES="__EXTRA_RANGES__"
 STATE_FILE="/tmp/opnsense_nat_state"
 PIDFILE="/var/run/nat_logger.pid"
 
@@ -46,14 +48,19 @@ send_log "NAT Logger starting"
 # (WAN addr:port first, local client addr:port in parentheses; counters are out:in = sent:recv.)
 # Also handles reversed parens and non-NAT "local:port -> dst:port" lines.
 parse_and_log() {
-    pfctl -s state -v 2>/dev/null | awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
+    pfctl -s state -v 2>/dev/null | awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" -v extra="$EXTRA_RANGES" '
         function ip2i(a, p) {
             if (split(a, p, ".") != 4) return -1
             return ((p[1]*256 + p[2])*256 + p[3])*256 + p[4]
         }
-        function in_range(ip, n) {
+        function in_range(ip, n, k) {
             n = ip2i(ip)
-            return (n >= min_i && n <= max_i)
+            if (n < 0) return 0
+            if (n >= min_i && n <= max_i) return 1
+            for (k = 1; k <= extra_n; k++) {
+                if (n >= emin[k] && n <= emax[k]) return 1
+            }
+            return 0
         }
         function flush_pending() {
             if (p_src != "") {
@@ -65,6 +72,20 @@ parse_and_log() {
         BEGIN {
             min_i = ip2i(min)
             max_i = ip2i(max)
+            extra_n = 0
+            if (extra != "") {
+                m = split(extra, parts, ",")
+                for (k = 1; k <= m; k++) {
+                    if (split(parts[k], ab, "-") == 2) {
+                        s = ip2i(ab[1]); e = ip2i(ab[2])
+                        if (s >= 0 && e >= s) {
+                            extra_n++
+                            emin[extra_n] = s
+                            emax[extra_n] = e
+                        }
+                    }
+                }
+            }
             p_src = ""; p_pkts = p_bsent = p_brecv = "-"
         }
         /^[[:space:]]/ {
@@ -181,6 +202,7 @@ sed -i.bak \
     -e "s|__PORTAL_IP__|${PORTAL_IP}|g" \
     -e "s|__USER_VLAN_MIN__|${USER_VLAN_MIN}|g" \
     -e "s|__USER_VLAN_MAX__|${USER_VLAN_MAX}|g" \
+    -e "s|__EXTRA_RANGES__|${EXTRA_RANGES}|g" \
     /root/nat_logger.sh
 rm -f /root/nat_logger.sh.bak
 chmod 755 /root/nat_logger.sh

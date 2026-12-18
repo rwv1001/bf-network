@@ -6,6 +6,7 @@ set -e
 PORTAL_IP="${PORTAL_IP:?PORTAL_IP required}"
 USER_VLAN_MIN="${USER_VLAN_MIN:?USER_VLAN_MIN is required}"
 USER_VLAN_MAX="${USER_VLAN_MAX:?USER_VLAN_MAX is required}"
+EXTRA_RANGES="${EXTRA_RANGES:-}"
 
 # UniFi OS 1.x uses /mnt/data; UniFi OS 2.x+ uses /data.
 if [ -d /mnt/data ]; then
@@ -28,6 +29,7 @@ SYSLOG_TAG="NAT-Logger"
 REMOTE_SYSLOG="__PORTAL_IP__"
 USER_VLAN_MIN="__USER_VLAN_MIN__"
 USER_VLAN_MAX="__USER_VLAN_MAX__"
+EXTRA_RANGES="__EXTRA_RANGES__"
 logger -t "$SYSLOG_TAG" "NAT Logger starting - logging to $REMOTE_SYSLOG"
 logger -t "$SYSLOG_TAG" -n "$REMOTE_SYSLOG" "NAT Logger starting"
 
@@ -39,15 +41,38 @@ sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
 # such events are skipped rather than manufacturing a WAN port. UPDATE and
 # DESTROY can provide it. Counters (when available) are cumulative per tuple.
 conntrack -E -o extended 2>/dev/null |
-awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" '
+awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" -v extra="$EXTRA_RANGES" '
 function ip2n(ip, a) {
     if (split(ip,a,".") != 4) return -1
     for (k=1;k<=4;k++) if (a[k] !~ /^[0-9]+$/ || a[k] < 0 || a[k] > 255) return -1
     return ((a[1]*256+a[2])*256+a[3])*256+a[4]
 }
-function within_user_vlan(ip, num) {
+BEGIN {
+    min_n = ip2n(min)
+    max_n = ip2n(max)
+    extra_n = 0
+    if (extra != "") {
+        m = split(extra, parts, ",")
+        for (k=1; k<=m; k++) {
+            if (split(parts[k], ab, "-") == 2) {
+                s = ip2n(ab[1]); e = ip2n(ab[2])
+                if (s >= 0 && e >= s) {
+                    extra_n++
+                    emin[extra_n] = s
+                    emax[extra_n] = e
+                }
+            }
+        }
+    }
+}
+function within_user_vlan(ip, num, k) {
     num=ip2n(ip)
-    return num>=0 && num>=ip2n(min) && num<=ip2n(max)
+    if (num < 0) return 0
+    if (num >= min_n && num <= max_n) return 1
+    for (k=1; k<=extra_n; k++) {
+        if (num >= emin[k] && num <= emax[k]) return 1
+    }
+    return 0
 }
 {
     event=""
@@ -94,6 +119,7 @@ sed -i \
     -e "s|__PORTAL_IP__|${PORTAL_IP}|" \
     -e "s|__USER_VLAN_MIN__|${USER_VLAN_MIN}|" \
     -e "s|__USER_VLAN_MAX__|${USER_VLAN_MAX}|" \
+    -e "s|__EXTRA_RANGES__|${EXTRA_RANGES}|" \
     "${DATA_DIR}/nat_logger.sh"
 chmod +x "${DATA_DIR}/nat_logger.sh"
 

@@ -1,0 +1,32 @@
+{
+  "description": "Adds data_usage_hourly rollup table for multi-granularity stacked bar charts (hourly/daily/weekly/monthly/yearly) and updates router NAT loggers + nat-parser to include ISP router LAN subnets (e.g. VLAN 3 bypass traffic).",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "commit-migrations/0f48ac6-up.sh",
+    "down": "commit-migrations/0f48ac6-down.sh",
+    "verify_up": [
+      {"type": "table", "name": "data_usage_hourly"}
+    ],
+    "verify_down": [
+      {"type": "table_absent", "name": "data_usage_hourly"}
+    ]
+  },
+  "post_update": {
+    "description": "Rebuild nat-parser (EXTRA_RANGES support) and restart web (stacked usage charts and hourly rollup sweeper)",
+    "notes": "Re-run the NAT logger install script on UDM/OPNsense/OpenWRT routers (or let nat-parser reinstall it) so VLAN 3 / ISP router LAN subnets are included.",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild nat-parser and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  }
+}
