@@ -1,0 +1,21 @@
+{
+  "description": "Suppresses watchdog remote-syslog staleness alerts when DNS lookups are also idle by exposing last_dns_lookup_age_sec on /health.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "post_update": {
+    "description": "Rebuild watchdog (DNS-aware syslog staleness check) and restart web (expose last_dns_lookup_age_sec on /health)",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild watchdog and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog",
+      "docker compose restart web"
+    ]
+  }
+}

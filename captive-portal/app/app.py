@@ -12,7 +12,7 @@ Shared helpers live in core/:
   core/vlan_utils.py
 """
 
-from datetime import timedelta
+from datetime import datetime,timedelta
 import hmac as _hmac
 import json
 import logging
@@ -305,10 +305,24 @@ def create_app():
         threads_ok = all(v in ('ok', 'unknown') for v in threads.values())
         overall_ok = db_ok and threads_ok
 
+        last_dns_lookup_age_sec = None
+        if db_ok:
+            try:
+                max_dns_ts = db.session.execute(
+                    text('SELECT MAX(lookup_timestamp) FROM dns_lookups')
+                ).scalar()
+                if max_dns_ts is not None:
+                    last_dns_lookup_age_sec = max(
+                        0, int((datetime.now() - max_dns_ts).total_seconds())
+                    )
+            except Exception as exc:
+                logger.warning('Health check dns_lookups query failed: %s', exc)
+
         payload = {
             'status': 'healthy' if overall_ok else 'unhealthy',
             'db':     'ok' if db_ok else f'error: {db_error}',
             'threads': threads,
+            'last_dns_lookup_age_sec': last_dns_lookup_age_sec,
         }
         return jsonify(payload), 200 if overall_ok else 500
 

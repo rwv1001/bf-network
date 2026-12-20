@@ -796,6 +796,7 @@ def check_health(cfg: dict, state: dict) -> list[str]:
     timeout = cfg['health_timeout']
     threshold = cfg['health_fail_threshold']
     hs = _check_state(state, 'health')
+    hs['last_dns_lookup_age_sec'] = None
     alerts = []
 
     ok = False
@@ -805,6 +806,9 @@ def check_health(cfg: dict, state: dict) -> list[str]:
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read())
+            dns_age = body.get('last_dns_lookup_age_sec')
+            if isinstance(dns_age, (int, float)) and not isinstance(dns_age, bool):
+                hs['last_dns_lookup_age_sec'] = float(dns_age)
             ok = (resp.status == 200 and body.get('status') == 'healthy')
             if not ok:
                 # Server responded but reports unhealthy — extract specifics
@@ -1133,11 +1137,13 @@ def check_central(cfg: dict, state: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def check_syslog_stale(cfg: dict, state: dict) -> list[str]:
-    """Alert if the remote syslog file hasn't been written to recently.
+    """Alert if the remote syslog file hasn't been written to recently while DNS is active.
 
     This catches the case where the NAT logger on the UDM has stopped
     sending data (e.g. wrong SYSLOG_SERVER IP, process died, UDM reboot)
     without requiring the nat-parser container itself to be down.
+    When DNS lookups have also ceased for at least ``stale_sec`` (idle network),
+    the alert is suppressed to avoid false positives.
     """
     log_path = cfg['syslog_log_path']
     stale_sec = cfg['syslog_stale_sec']
@@ -1145,25 +1151,43 @@ def check_syslog_stale(cfg: dict, state: dict) -> list[str]:
         return []
 
     ss = _check_state(state, 'syslog_stale')
+    dns_age = state.get('health', {}).get('last_dns_lookup_age_sec')
     alerts = []
 
     try:
         mtime = os.path.getmtime(log_path)
         age = time.time() - mtime
         if age > stale_sec:
-            if not ss.get('alerting'):
+            dns_active = (
+                isinstance(dns_age, (int, float))
+                and not isinstance(dns_age, bool)
+                and dns_age < stale_sec
+            )
+            if not dns_active:
+                log.info(
+                    'Syslog stale (%ds) but DNS lookups are also quiet (dns_age=%s) — suppressing alert',
+                    int(age),
+                    f'{int(dns_age)}s' if isinstance(dns_age, (int, float)) else 'unknown',
+                )
+            elif not ss.get('alerting'):
                 ss['alerting'] = True
                 minutes = int(age // 60)
+                dns_minutes = int(dns_age // 60)
+                dns_ago = f'{dns_minutes} minute(s) ago' if dns_minutes > 0 else 'less than a minute ago'
                 alerts.append(
                     f'Remote syslog file <code>{log_path}</code> has not been updated '
-                    f'for <strong>{minutes} minutes</strong> — '
+                    f'for <strong>{minutes} minutes</strong> while DNS lookups are still being recorded '
+                    f'(last DNS lookup {dns_ago}) — '
                     f'the NAT logger on the UDM may have stopped.'
                     + _hint(
                         'Check NAT logger: <code>ssh root@192.168.1.1 pgrep -af nat_logger</code>',
                         'Reinstall: <code>docker restart nat-parser</code> (auto-reinstalls if down)',
                     )
                 )
-                log.warning('Syslog stale: %s not updated for %ds', log_path, int(age))
+                log.warning(
+                    'Syslog stale: %s not updated for %ds (last DNS lookup %ds ago)',
+                    log_path, int(age), int(dns_age),
+                )
         else:
             if ss.get('alerting'):
                 ss['alerting'] = False
