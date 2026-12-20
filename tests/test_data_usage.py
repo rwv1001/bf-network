@@ -94,7 +94,7 @@ class NatParserByteParsingTests(TestCase):
         )
         parsed = parser.parse_nat_line(line)
         self.assertIsNotNone(parsed)
-        ts, src_ip, src_port, dst_ip, dst_port, wan_port, event, pkts, bsent, brecv = parsed
+        ts, src_ip, src_port, dst_ip, dst_port, wan_port, event, pkts, bsent, brecv, router_ip = parsed
         self.assertEqual(src_ip, '10.7.11.30')
         self.assertEqual(src_port, 51234)
         self.assertEqual(dst_ip, '142.250.180.14')
@@ -104,6 +104,7 @@ class NatParserByteParsingTests(TestCase):
         self.assertEqual(pkts, 42)
         self.assertEqual(bsent, 12345)
         self.assertEqual(brecv, 987654)
+        self.assertEqual(router_ip, '192.168.1.1')
 
     def test_process_nat_entry_keeps_max_cumulative_bytes(self):
         NATParser = self._load_parser_class()
@@ -129,6 +130,8 @@ class ViewTrafficPermissionWiringTests(TestCase):
         init_sql = (ROOT / 'captive-portal/init-db.sql').read_text(encoding='utf-8')
         self.assertIn('bytes_sent BIGINT', init_sql)
         self.assertIn('bytes_received BIGINT', init_sql)
+        self.assertIn('isp_router_id INTEGER', init_sql)
+        self.assertIn('is_multi_sim BOOLEAN', init_sql)
         self.assertIn('CREATE TABLE IF NOT EXISTS data_usage_hourly', init_sql)
 
 
@@ -174,6 +177,49 @@ class StackedChartBuilderTests(TestCase):
         self.assertEqual(today_bar['total'], 3600)
         self.assertEqual(today_bar['segments']['untracked']['total'], 2000)
         self.assertEqual(today_bar['segments']['other']['total'], 100)
+
+
+class NatLoggerExtraRangesTests(TestCase):
+    def test_awk_filter_matches_all_extra_ranges(self):
+        import re
+        import subprocess
+
+        sample_input = "\n".join([
+            "    [UPDATE] ipv4 2 tcp 6 300 ESTABLISHED src=10.7.11.30 dst=1.1.1.1 sport=40000 dport=443 packets=5 bytes=500 src=1.1.1.1 dst=192.168.0.50 sport=443 dport=40000 packets=6 bytes=1200",
+            "    [UPDATE] ipv4 2 tcp 6 300 ESTABLISHED src=192.168.3.42 dst=1.1.1.1 sport=40001 dport=443 packets=5 bytes=500 src=1.1.1.1 dst=192.168.0.50 sport=443 dport=40001 packets=6 bytes=1200",
+            "    [UPDATE] ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.70 dst=1.1.1.1 sport=40002 dport=443 packets=5 bytes=500 src=1.1.1.1 dst=192.168.0.50 sport=443 dport=40002 packets=6 bytes=1200",
+            "    [UPDATE] ipv4 2 tcp 6 300 ESTABLISHED src=172.16.0.99 dst=1.1.1.1 sport=40003 dport=443 packets=5 bytes=500 src=1.1.1.1 dst=192.168.0.50 sport=443 dport=40003 packets=6 bytes=1200",
+        ]) + "\n"
+
+        for rel_path in (
+            'scripts/udm-nat-logger-persist.sh',
+            'scripts/ubuntu-5g-nat-logger-install.sh',
+        ):
+            script_text = (ROOT / rel_path).read_text(encoding='utf-8')
+            m = re.search(
+                r"awk -v min=\"\$USER_VLAN_MIN\" -v max=\"\$USER_VLAN_MAX\" -v extra=\"\$EXTRA_RANGES\" '(.*?)' \| while",
+                script_text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(m, f"awk block not found in {rel_path}")
+            proc = subprocess.run(
+                [
+                    "awk",
+                    "-v", "min=10.7.2.0",
+                    "-v", "max=10.7.95.255",
+                    "-v", "extra=192.168.3.0-192.168.3.255,192.168.1.0-192.168.1.255",
+                    m.group(1),
+                ],
+                input=sample_input,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            out = proc.stdout
+            self.assertIn("local_src=10.7.11.30:40000", out, rel_path)
+            self.assertIn("local_src=192.168.3.42:40001", out, rel_path)
+            self.assertIn("local_src=192.168.1.70:40002", out, rel_path)
+            self.assertNotIn("local_src=172.16.0.99:40003", out, rel_path)
 
 
 if __name__ == '__main__':

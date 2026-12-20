@@ -39,9 +39,9 @@ fi
 
 EXPECT_SCRIPT="$SCRIPT_DIR/test-switch-temp.exp"
 
-# Shared pieces: bf-central install/restore, the disaster-recovery modes, and
-# --new-site (a new site started from an existing site's answers).
-for _lib in central recovery newsite; do
+# Shared pieces: bf-central install/restore, the disaster-recovery modes,
+# --new-site, and --setup-5g-router.
+for _lib in central recovery newsite router5g; do
     if [ ! -f "$SCRIPT_DIR/lib/$_lib.sh" ]; then
         echo "ERROR: $SCRIPT_DIR/lib/$_lib.sh is missing." >&2
         echo "Make sure you have the full installer/ directory (installer.sh + lib/)." >&2
@@ -249,6 +249,15 @@ parse_args() {
                 [ "$#" -ge 2 ] || die "--new-site requires the new site's short code (e.g. oxf)."
                 RECOVERY_MODE="new-site"; NEWSITE_CODE="$2"
                 shift 2
+                ;;
+            --setup-5g-router)
+                RECOVERY_MODE="setup-5g-router"
+                if [ "$#" -ge 2 ] && [[ "$2" != -* ]]; then
+                    ROUTER5G_TARGET_IP="$2"
+                    shift 2
+                else
+                    shift
+                fi
                 ;;
             --dry-run)
                 NEWSITE_DRY_RUN=1
@@ -3192,10 +3201,14 @@ setup_dns01_certificate() {
     # Issue the certificate using the secure key file
     info "3. Issuing certificate via DNS-01"
 
-    pi_sudo "printf \"%s\n\" \"#!/bin/sh\" \"docker restart npm >/dev/null 2>&1 || docker restart nginx-proxy-manager >/dev/null 2>&1 || exit 0\" > /usr/local/sbin/bf-network-acme-reload && chmod 755 /usr/local/sbin/bf-network-acme-reload"
-    info "4. Created reload command for acme.sh to restart NPM after renewal."
-    pi_sudo "export BUNNY_API_KEY=\$(cat /root/.bunny_api_key); /root/.acme.sh/acme.sh --issue --dns dns_bunny --server letsencrypt $q_domain_args --key-file $q_cert_dir/privkey.pem --fullchain-file $q_cert_dir/fullchain.pem --reloadcmd /usr/local/sbin/bf-network-acme-reload --force --debug 2 --log /tmp/acme-bunny.log || { cat /tmp/acme-bunny.log; exit 1; }"
-    info "5. Certificate issuance completed. Check /tmp/acme-bunny.log for details."
+    local q_reloadcmd
+    q_reloadcmd="$(shell_quote "$PI_REPO_DIR/scripts/acme-renew-deploy.sh $MAIN_DOMAIN $ORACLE_VPS_HOST $ORACLE_VPS_USER /home/$PI_USER/.ssh/oracle_rsa")"
+    pi_sudo "chmod 755 $(shell_quote "$PI_REPO_DIR/scripts/acme-renew-deploy.sh")
+             export BUNNY_API_KEY=\$(cat /root/.bunny_api_key)
+             /root/.acme.sh/acme.sh --issue --dns dns_bunny --server letsencrypt $q_domain_args --force --debug 2 --log /tmp/acme-bunny.log || { cat /tmp/acme-bunny.log; exit 1; }
+             /root/.acme.sh/acme.sh --install-cert -d $(shell_quote "$MAIN_DOMAIN") --key-file $q_cert_dir/privkey.pem --fullchain-file $q_cert_dir/fullchain.pem --reloadcmd $q_reloadcmd"
+    info "4. Issued and installed the certificate with an automatic NPM deployment hook."
+    info "5. Check /tmp/acme-bunny.log if certificate issuance fails."
     
     # Permissions on the certificate files
     pi_sudo "chmod 640 $q_cert_dir/privkey.pem"
@@ -3203,9 +3216,9 @@ setup_dns01_certificate() {
     pi_sudo "chown -R $PI_USER:$PI_USER $q_cert_dir || true"
 
     info "6. Set permissions on certificate files and ownership to $PI_USER."
-    pi_sudo "/root/.acme.sh/acme.sh --install-cronjob || true"
+    pi_sudo "/root/.acme.sh/acme.sh --install-cronjob"
     info "7. Installed acme.sh cron job for automatic renewal."
-    pi_sudo "crontab -l | grep -q acme.sh && echo 'acme.sh renewal cron is installed' || echo 'WARNING: acme.sh cron job not found'"
+    pi_sudo "crontab -l | grep -q 'acme.sh --cron' || { echo 'ERROR: acme.sh renewal cron job not found' >&2; exit 1; }"
 
     info "8. Certificate issued for $MAIN_DOMAIN"
 
@@ -5450,6 +5463,7 @@ if [ -z "$RECOVERY_MODE" ]; then
     echo "  5) Create a new recovery key (once per organisation)"
     echo "  6) Retarget the tunnel VPS"
     echo "  7) Create a NEW site based on an existing site (e.g. London -> Oxford)"
+    echo "  8) Set up a Multi-SIM 5G router (Ubuntu / Pi OS + Quectel RM520N-GL / RM502Q-AE)"
     echo "  q) Quit"
     echo
     read -r -p "Choice [1]: " choice
@@ -5500,6 +5514,9 @@ if [ -z "$RECOVERY_MODE" ]; then
             read -r -p "Dry run only (show the plan, write nothing)? [y/N]: " _dry
             case "${_dry,,}" in y|yes) NEWSITE_DRY_RUN=1 ;; esac
             ;;
+        8)
+            RECOVERY_MODE="setup-5g-router"
+            ;;
         q|Q) echo "Bye."; exit 0 ;;
         *) die "Invalid choice." ;;
     esac
@@ -5517,6 +5534,7 @@ case "$RECOVERY_MODE" in
     restore-central) restore_central_from_bundle; exit 0 ;;
     clone-switch)    recovery_clone_switch; exit 0 ;;
     new-site)        newsite_main; exit 0 ;;
+    setup-5g-router) router5g_main; exit 0 ;;
 esac
 
 state_init

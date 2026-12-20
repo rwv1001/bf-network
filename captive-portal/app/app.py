@@ -367,6 +367,7 @@ def create_app():
         start_data_usage_sweeper,
         start_device_expiry_sweeper,
         start_ip_lease_sweeper,
+        start_multi_sim_sweeper,
         start_switch_link_status_sweeper,
         start_vlan_capacity_sweeper,
         start_wifi_confirmation_sweeper,
@@ -382,6 +383,7 @@ def create_app():
     start_vlan_capacity_sweeper(app)
     start_device_expiry_sweeper(app)
     start_data_usage_sweeper(app)
+    start_multi_sim_sweeper(app)
     from core.ap_ingress_acl import start_ap_ingress_acl_reconciler
     start_ap_ingress_acl_reconciler(app)
     startup_switch_discovery(app)

@@ -478,6 +478,10 @@ def main():
         print("npm-setup: PORTAL_URL not set - nothing to do.", flush=True)
         return
 
+    refresh_certificate_only = sys.argv[1:] == ["--refresh-certificate-only"]
+    if sys.argv[1:] and not refresh_certificate_only:
+        raise SystemExit(f"npm-setup: unknown arguments: {' '.join(sys.argv[1:])}")
+
     CAPTIVE_HOSTS = build_captive_hosts()
 
     domain = urlparse(PORTAL_URL).hostname
@@ -486,6 +490,11 @@ def main():
 
     _wait_for_npm()
     token = _ensure_admin_token(domain)
+    if refresh_certificate_only:
+        if not _import_custom_certificate(token, domain):
+            raise SystemExit("npm-setup: custom certificate refresh failed; certificate files are missing.")
+        return
+
     _set_default_site_redirect(token)
     for host_def in CAPTIVE_HOSTS:
         domain = host_def["domain"]

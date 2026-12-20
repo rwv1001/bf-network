@@ -533,13 +533,15 @@ def admin_isp_routers():
                 flash(f'{switch_host_f} {switch_port} is an inter-switch link. Choose another port.', 'error')
                 return redirect(url_for('admin.isp_routers.admin_isp_routers'))
             nat_logger_type = request.form.get('nat_logger_type', 'none').strip()
-            if nat_logger_type not in ('none', 'udm', 'openwrt', 'opnsense'):
+            if nat_logger_type not in ('none', 'udm', 'openwrt', 'opnsense', 'linux_5g'):
                 nat_logger_type = 'none'
+            is_multi_sim = bool(request.form.get('is_multi_sim')) or (nat_logger_type == 'linux_5g')
             router = ISPRouter(
                 name=name, subnet=subnet, vlan_id=vlan_id,
                 gateway_ip=gateway_ip,
                 switch_port=switch_port, switch_host=switch_host_f,
                 dhcp_snooping_trust=True, nat_logger_type=nat_logger_type,
+                is_multi_sim=is_multi_sim,
             )
             db.session.add(router)
             db.session.commit()
@@ -637,8 +639,12 @@ def admin_isp_routers():
             router.switch_host = new_switch_host_f
             router.dhcp_snooping_trust = True
             new_nat = request.form.get('nat_logger_type', router.nat_logger_type).strip()
-            if new_nat in ('none', 'udm', 'openwrt', 'opnsense'):
+            if new_nat in ('none', 'udm', 'openwrt', 'opnsense', 'linux_5g'):
                 router.nat_logger_type = new_nat
+            if 'is_multi_sim_present' in request.form:
+                router.is_multi_sim = bool(request.form.get('is_multi_sim'))
+            elif router.nat_logger_type == 'linux_5g':
+                router.is_multi_sim = True
             vlan_changed = old_vlan_id != router.vlan_id
             host_changed = (old_switch_host or '') != (new_switch_host_f or '')
             # Same port name on a different switch is still a move. GE1/0/47 on
@@ -766,9 +772,162 @@ def admin_isp_routers():
             flash(f'ISP router "{deleted_name}" deleted.', 'success')
             return redirect(url_for('admin.isp_routers.admin_isp_routers'))
 
+        elif action == 'update_sim_policy':
+            import json as _json
+            router = ISPRouter.query.get_or_404(request.form.get('router_id'))
+            mode = request.form.get('sim_switch_mode', 'manual').strip()
+            if mode not in ('manual', 'periodic', 'quota', 'both'):
+                mode = 'manual'
+            router.sim_switch_mode = mode
+            router.modem_model = (request.form.get('modem_model') or '').strip() or router.modem_model
+
+            raw_count = (request.form.get('sim_count') or '').strip()
+            if raw_count.isdigit():
+                router.sim_count = max(2, min(16, int(raw_count)))
+
+            # Save per-SIM slot labels, APNs, and auto-switch enabled flags (supports 2..16 SIMs)
+            slots_out = []
+            for s in range(1, router.sim_count + 1):
+                lbl = (request.form.get(f'slot_{s}_label') or '').strip()
+                apn = (request.form.get(f'slot_{s}_apn') or '').strip()
+                enabled = bool(request.form.get(f'slot_{s}_enabled')) if f'slot_{s}_present' in request.form else True
+                slots_out.append({
+                    'slot': s,
+                    'label': lbl or f'Board {(s - 1) // 2 + 1} – SIM {(s - 1) % 2 + 1}',
+                    'apn': apn,
+                    'enabled': enabled,
+                })
+            router.sim_slots_json = _json.dumps(slots_out)
+            # Keep legacy sim1/sim2 columns in sync for convenience
+            if len(slots_out) >= 1:
+                router.sim1_label = slots_out[0]['label'] or None
+                router.sim1_apn = slots_out[0]['apn'] or None
+            if len(slots_out) >= 2:
+                router.sim2_label = slots_out[1]['label'] or None
+                router.sim2_apn = slots_out[1]['apn'] or None
+
+            raw_day = (request.form.get('sim_switch_day') or '').strip()
+            if raw_day.isdigit():
+                router.sim_switch_day = max(1, min(28, int(raw_day)))
+            elif not raw_day:
+                router.sim_switch_day = None
+
+            raw_time = (request.form.get('sim_switch_time') or '').strip()
+            if raw_time and len(raw_time) == 5 and raw_time[2] == ':':
+                router.sim_switch_time = raw_time
+            elif not raw_time:
+                router.sim_switch_time = '03:00'
+
+            raw_quota = (request.form.get('sim_quota_gb') or '').strip()
+            try:
+                q = float(raw_quota) if raw_quota else None
+                router.sim_quota_gb = q if (q is not None and q > 0) else None
+            except ValueError:
+                flash('Quota (GB) must be a positive number.', 'error')
+                return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
+            metric = request.form.get('sim_quota_metric', 'total').strip()
+            router.sim_quota_metric = metric if metric in ('total', 'download', 'upload') else 'total'
+
+            window = request.form.get('sim_quota_window', 'rolling_30d').strip()
+            router.sim_quota_window = window if window in ('rolling_30d', 'billing_cycle') else 'rolling_30d'
+
+            raw_bday = (request.form.get('sim_billing_day') or '1').strip()
+            router.sim_billing_day = max(1, min(28, int(raw_bday))) if raw_bday.isdigit() else 1
+
+            db.session.commit()
+            flash(f'Multi-SIM switching policy saved for "{router.name}" ({router.sim_count} SIM slots).', 'success')
+            return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
+        elif action == 'switch_sim':
+            from datetime import datetime as _dt
+            from core.router_5g import switch_5g_router_sim
+
+            router = ISPRouter.query.get_or_404(request.form.get('router_id'))
+            try:
+                target_sim = int(request.form.get('target_sim', 1))
+            except ValueError:
+                target_sim = 1
+            res = switch_5g_router_sim(router, target_sim)
+            if res.get('ok'):
+                router.active_sim = int(res.get('active_sim') or target_sim)
+                if res.get('sim_count') and int(res['sim_count']) >= 2:
+                    router.sim_count = int(res['sim_count'])
+                if res.get('model') and res['model'] != 'unknown':
+                    router.modem_model = res['model']
+                router.sim_last_switched_at = _dt.utcnow()
+                db.session.commit()
+                oper = res.get('operator') or 'connecting…'
+                flash(
+                    f'Switched "{router.name}" to SIM {router.active_sim} '
+                    f'(modem={router.modem_model or "5G"}, operator={oper}, IP={res.get("wwan_ip") or "pending"}).',
+                    'success',
+                )
+            else:
+                flash(f'Failed to switch SIM on "{router.name}": {res.get("error")}', 'error')
+            return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
+        elif action == 'check_sim_status':
+            from core.router_5g import get_5g_router_status
+
+            router = ISPRouter.query.get_or_404(request.form.get('router_id'))
+            res = get_5g_router_status(router)
+            if res.get('ok'):
+                if res.get('sim_count') and int(res['sim_count']) >= 2:
+                    router.sim_count = int(res['sim_count'])
+                if res.get('active_sim') and 1 <= int(res['active_sim']) <= router.sim_count:
+                    router.active_sim = int(res['active_sim'])
+                if res.get('model') and res['model'] != 'unknown':
+                    router.modem_model = res['model']
+                db.session.commit()
+                flash(
+                    f'"{router.name}" status: Boards={res.get("modem_count", 1)}, '
+                    f'SIM Slots={router.sim_count}, Model={res.get("model") or "unknown"}, '
+                    f'Active SIM={router.active_sim}, Operator={res.get("operator") or "—"}, '
+                    f'Signal(CSQ)={res.get("signal_csq") or "—"}, WWAN IP={res.get("wwan_ip") or "—"}.',
+                    'success',
+                )
+            else:
+                flash(f'Status check failed for "{router.name}": {res.get("error")}', 'warning')
+            return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
     routers = ISPRouter.query.order_by(ISPRouter.id).all()
     used_vlan_ids = {r.vlan_id for r in routers}
     switch_hosts  = get_switch_hosts()
+
+    # Compute current-period usage and SIM slot list per multi-SIM router for display
+    from datetime import datetime as _dt
+    from core.router_5g import compute_quota_window_start, get_sim_slots, BYTES_PER_GB
+    from blueprints.admin.traffic import query_isp_router_usage_bytes, format_bytes
+
+    multi_sim_usage = {}
+    multi_sim_slots = {}
+    now_utc = _dt.utcnow()
+    for r in routers:
+        if not r.is_multi_sim:
+            continue
+        multi_sim_slots[r.id] = get_sim_slots(r)
+        since_dt = compute_quota_window_start(
+            now_utc,
+            window_mode=r.sim_quota_window or 'rolling_30d',
+            billing_day=r.sim_billing_day or 1,
+            last_switched_at=r.sim_last_switched_at,
+        )
+        u = query_isp_router_usage_bytes(r.id, since_dt)
+        metric = r.sim_quota_metric or 'total'
+        metric_bytes = (
+            u['download_bytes'] if metric == 'download'
+            else u['upload_bytes'] if metric == 'upload'
+            else u['total_bytes']
+        )
+        multi_sim_usage[r.id] = {
+            'since_dt': since_dt,
+            'upload_str': format_bytes(u['upload_bytes']),
+            'download_str': format_bytes(u['download_bytes']),
+            'total_str': format_bytes(u['total_bytes']),
+            'metric_gb': metric_bytes / BYTES_PER_GB,
+            'metric_str': format_bytes(metric_bytes),
+        }
 
     switch_ports_by_host = []
     for host in switch_hosts:
@@ -793,6 +952,9 @@ def admin_isp_routers():
     return render_template(
         'admin_isp_routers.html',
         routers=routers,
+        multi_sim_routers=[r for r in routers if r.is_multi_sim],
+        multi_sim_usage=multi_sim_usage,
+        multi_sim_slots=multi_sim_slots,
         switch_ports=switch_ports_list,
         switch_ports_by_host=switch_ports_by_host,
         switch_hosts=switch_hosts,

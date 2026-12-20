@@ -247,9 +247,19 @@
 {% block content %}
 <div class="period-tabs">
     <span style="font-size: 13px; color: #64748b; font-weight: 600;">Summary Window:</span>
-    <a href="{{ url_for('admin.traffic.data_usage', days=7, granularity=granularity) }}" class="period-tab {% if summary.days == 7 %}active{% endif %}">Last 7 Days</a>
-    <a href="{{ url_for('admin.traffic.data_usage', days=30, granularity=granularity) }}" class="period-tab {% if summary.days == 30 %}active{% endif %}">Last 30 Days (Month)</a>
-    <a href="{{ url_for('admin.traffic.data_usage', days=90, granularity=granularity) }}" class="period-tab {% if summary.days == 90 %}active{% endif %}">Last 90 Days</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=7, granularity=granularity, isp_id=selected_isp_id) }}" class="period-tab {% if summary.days == 7 %}active{% endif %}">Last 7 Days</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=30, granularity=granularity, isp_id=selected_isp_id) }}" class="period-tab {% if summary.days == 30 %}active{% endif %}">Last 30 Days (Month)</a>
+    <a href="{{ url_for('admin.traffic.data_usage', days=90, granularity=granularity, isp_id=selected_isp_id) }}" class="period-tab {% if summary.days == 90 %}active{% endif %}">Last 90 Days</a>
+    {% if isp_routers %}
+    <span style="color: #cbd5e1; margin: 0 4px;">|</span>
+    <span style="font-size: 13px; color: #64748b; font-weight: 600;">ISP Router:</span>
+    <a href="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=granularity) }}"
+       class="period-tab {% if selected_isp_id is none %}active{% endif %}">All ISPs</a>
+    {% for r in isp_routers %}
+    <a href="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=granularity, isp_id=r.id) }}"
+       class="period-tab {% if selected_isp_id == r.id %}active{% endif %}">{{ r.name }} (VLAN {{ r.vlan_id }})</a>
+    {% endfor %}
+    {% endif %}
 </div>
 
 {% if summary.total_sessions > 0 and summary.metered_sessions < summary.total_sessions %}
@@ -305,7 +315,7 @@
         <h2 style="margin: 0;">Data Usage Over Time by User &amp; Untracked Traffic</h2>
         <div class="chart-controls">
             {% for gkey, ginfo in granularities.items() %}
-            <a href="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=gkey) }}"
+            <a href="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=gkey, isp_id=selected_isp_id) }}"
                class="chart-btn {% if granularity == gkey %}active{% endif %}">{{ ginfo.label }}</a>
             {% endfor %}
             <span style="color: #cbd5e1; margin: 0 2px;">|</span>
@@ -339,7 +349,7 @@
     </div>
     {% endif %}
 
-    <form method="POST" action="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=granularity) }}">
+    <form method="POST" action="{{ url_for('admin.traffic.data_usage', days=summary.days, granularity=granularity, isp_id=selected_isp_id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="alert-form-grid">
             <div class="field">

@@ -287,6 +287,24 @@ class ISPRouter(db.Model):
     switch_host = db.Column(db.String(50), nullable=True)           # e.g. "192.168.99.2" — which HP5130 this router is on
     dhcp_snooping_trust = db.Column(db.Boolean, default=True, nullable=False)
     nat_logger_type = db.Column(db.String(20), nullable=False, default='none')
+    # Multi-SIM 5G router fields
+    is_multi_sim = db.Column(db.Boolean, default=False, nullable=False)
+    modem_model = db.Column(db.String(50), nullable=True)           # e.g. RM520N-GL, RM502Q-AE
+    sim_count = db.Column(db.Integer, default=2, nullable=False)
+    active_sim = db.Column(db.Integer, default=1, nullable=False)
+    sim1_apn = db.Column(db.String(100), nullable=True)
+    sim2_apn = db.Column(db.String(100), nullable=True)
+    sim1_label = db.Column(db.String(100), nullable=True)
+    sim2_label = db.Column(db.String(100), nullable=True)
+    sim_slots_json = db.Column(db.Text, nullable=True)              # JSON list of {slot, label, apn, enabled} for 2..N SIMs
+    sim_switch_mode = db.Column(db.String(20), default='manual', nullable=False)  # manual|periodic|quota|both
+    sim_switch_day = db.Column(db.Integer, nullable=True)           # 1..28 for periodic switch
+    sim_switch_time = db.Column(db.String(5), nullable=True)        # HH:MM UTC
+    sim_quota_gb = db.Column(db.Float, nullable=True)
+    sim_quota_metric = db.Column(db.String(10), default='total', nullable=False)  # total|download|upload
+    sim_quota_window = db.Column(db.String(20), default='rolling_30d', nullable=False)  # rolling_30d|billing_cycle
+    sim_billing_day = db.Column(db.Integer, default=1, nullable=False)
+    sim_last_switched_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     # VLANs routed via this ISP

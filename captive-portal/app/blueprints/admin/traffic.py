@@ -531,7 +531,30 @@ def get_data_usage_alert_config() -> dict:
     }
 
 
-def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
+def query_isp_router_usage_bytes(isp_router_id: int, since_dt: datetime) -> dict:
+    """Return {'upload_bytes', 'download_bytes', 'total_bytes'} for one ISP router since since_dt."""
+    from sqlalchemy import text
+
+    excluded = sorted(_pi_self_ips() | _infra_ips())
+    row = db.session.execute(
+        text("""
+            SELECT
+                COALESCE(SUM(COALESCE(bytes_sent, 0)), 0)::bigint AS upload_bytes,
+                COALESCE(SUM(COALESCE(bytes_received, 0)), 0)::bigint AS download_bytes
+            FROM nat_sessions
+            WHERE isp_router_id = :isp_id
+              AND session_start >= :since_dt
+              AND (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+              AND NOT (host(src_ip) = ANY(:excluded))
+        """),
+        {'isp_id': int(isp_router_id), 'since_dt': since_dt, 'excluded': excluded},
+    ).mappings().first()
+    up = int(row['upload_bytes'] or 0) if row else 0
+    down = int(row['download_bytes'] or 0) if row else 0
+    return {'upload_bytes': up, 'download_bytes': down, 'total_bytes': up + down}
+
+
+def query_data_usage_summary(days: int = 30, top_limit: int = 25, isp_router_id=None) -> dict:
     """Aggregate upload/download bytes, daily totals, top users, and top devices.
 
     Filters to metered rows (indexed via idx_nat_sessions_metered_start) and
@@ -543,10 +566,14 @@ def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
     cutoff = datetime.utcnow() - timedelta(days=days)
     excluded = sorted(_pi_self_ips() | _infra_ips())
     params = {'cutoff': cutoff, 'excluded': excluded}
+    isp_clause = ""
+    if isp_router_id is not None:
+        isp_clause = "AND isp_router_id = :isp_id"
+        params['isp_id'] = int(isp_router_id)
 
     # 1. Daily totals (also gives overall upload, download, metered count, and earliest metered timestamp)
     daily_rows = db.session.execute(
-        text("""
+        text(f"""
             SELECT
                 DATE_TRUNC('day', session_start)::date AS day,
                 COALESCE(SUM(COALESCE(bytes_sent, 0)), 0)::bigint AS upload_bytes,
@@ -556,6 +583,7 @@ def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
             FROM nat_sessions
             WHERE session_start >= :cutoff
               AND (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+              {isp_clause}
               AND NOT (host(src_ip) = ANY(:excluded))
             GROUP BY 1
             ORDER BY 1 DESC
@@ -594,7 +622,7 @@ def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
 
     # 2. Aggregate per device first, then enrich the small set of devices with owner info
     device_rows = db.session.execute(
-        text("""
+        text(f"""
             WITH dev_agg AS (
                 SELECT
                     COALESCE(src_mac, host(src_ip)) AS device_key,
@@ -607,6 +635,7 @@ def query_data_usage_summary(days: int = 30, top_limit: int = 25) -> dict:
                 FROM nat_sessions
                 WHERE session_start >= :cutoff
                   AND (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
+                  {isp_clause}
                   AND NOT (host(src_ip) = ANY(:excluded))
                 GROUP BY COALESCE(src_mac, host(src_ip))
             ),
@@ -941,6 +970,7 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
             WITH dev_hour AS (
                 SELECT
                     DATE_TRUNC('hour', session_start) AS bucket_hour,
+                    COALESCE(isp_router_id, 0) AS isp_router_id,
                     COALESCE(src_mac, host(src_ip)) AS device_key,
                     MAX(src_mac) AS mac_address,
                     MAX(host(src_ip)) AS last_ip,
@@ -951,7 +981,7 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
                 WHERE (bytes_sent IS NOT NULL OR bytes_received IS NOT NULL)
                   {where_time}
                   AND NOT (host(src_ip) = ANY(:excluded))
-                GROUP BY 1, 2
+                GROUP BY 1, 2, 3
             ),
             resolved AS (
                 SELECT
@@ -969,6 +999,7 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
             with_user AS (
                 SELECT
                     r.bucket_hour,
+                    r.isp_router_id,
                     COALESCE(u.id, 0) AS user_id,
                     COALESCE(u.email, '') AS user_email,
                     TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) AS user_name,
@@ -986,9 +1017,10 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
                 LEFT JOIN users u ON u.id = do_cur.user_id
             )
             INSERT INTO data_usage_hourly
-                (bucket_hour, user_id, user_email, user_name, upload_bytes, download_bytes, sessions)
+                (bucket_hour, isp_router_id, user_id, user_email, user_name, upload_bytes, download_bytes, sessions)
             SELECT
                 bucket_hour,
+                isp_router_id,
                 user_id,
                 user_email,
                 MAX(user_name) AS user_name,
@@ -996,8 +1028,8 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
                 SUM(download_bytes)::bigint,
                 SUM(sessions)::bigint
             FROM with_user
-            GROUP BY bucket_hour, user_id, user_email
-            ON CONFLICT (bucket_hour, user_id, user_email) DO UPDATE SET
+            GROUP BY bucket_hour, isp_router_id, user_id, user_email
+            ON CONFLICT (bucket_hour, isp_router_id, user_id, user_email) DO UPDATE SET
                 user_name = EXCLUDED.user_name,
                 upload_bytes = EXCLUDED.upload_bytes,
                 download_bytes = EXCLUDED.download_bytes,
@@ -1008,7 +1040,7 @@ def refresh_data_usage_hourly(hours_back=3) -> None:
     db.session.commit()
 
 
-def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7) -> dict:
+def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7, isp_router_id=None) -> dict:
     """Refresh recent hourly rollups and build stacked bar chart data for granularity."""
     from sqlalchemy import text
 
@@ -1027,6 +1059,12 @@ def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7)
     start_dt = buckets_dt[0]
     trunc = DATA_USAGE_GRANULARITIES[granularity]['trunc']
 
+    qparams = {'start_dt': start_dt}
+    isp_clause = ""
+    if isp_router_id is not None:
+        isp_clause = "AND isp_router_id = :isp_id"
+        qparams['isp_id'] = int(isp_router_id)
+
     rows = db.session.execute(
         text(f"""
             SELECT
@@ -1038,10 +1076,11 @@ def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7)
                 COALESCE(SUM(download_bytes), 0)::bigint AS download_bytes
             FROM data_usage_hourly
             WHERE bucket_hour >= :start_dt
+              {isp_clause}
             GROUP BY 1, 2, 3
             ORDER BY 1 ASC
         """),
-        {'start_dt': start_dt},
+        qparams,
     ).mappings().all()
 
     return build_stacked_usage_chart(rows, granularity, now_utc, max_named_users=max_named_users)
@@ -1052,9 +1091,14 @@ def query_data_usage_chart(granularity: str = 'daily', max_named_users: int = 7)
 @permission_required('view_traffic')
 def data_usage():
     """Monthly upload/download data usage, highest users, stacked charts, and threshold alerts."""
+    from models import ISPRouter
+
     granularity = (request.args.get('granularity') or 'daily').strip().lower()
     if granularity not in DATA_USAGE_GRANULARITIES:
         granularity = 'daily'
+
+    raw_isp = (request.args.get('isp_id') or '').strip()
+    selected_isp_id = int(raw_isp) if raw_isp.isdigit() else None
 
     if request.method == 'POST':
         enabled = bool(request.form.get('alert_enabled'))
@@ -1066,14 +1110,14 @@ def data_usage():
                 raise ValueError('Threshold must be non-negative')
         except ValueError:
             flash('Please enter a valid non-negative number for the monthly threshold (GB).', 'error')
-            return redirect(url_for('admin.traffic.data_usage', granularity=granularity))
+            return redirect(url_for('admin.traffic.data_usage', granularity=granularity, isp_id=selected_isp_id))
         try:
             cooldown_hours = float(raw_cooldown) if raw_cooldown else 24.0
             if cooldown_hours < 1:
                 raise ValueError('Cooldown must be at least 1 hour')
         except ValueError:
             flash('Alert cooldown must be at least 1 hour.', 'error')
-            return redirect(url_for('admin.traffic.data_usage', granularity=granularity))
+            return redirect(url_for('admin.traffic.data_usage', granularity=granularity, isp_id=selected_isp_id))
 
         _set_setting_value('data_usage_alert_enabled', 'true' if enabled else 'false')
         _set_setting_value('data_usage_threshold_gb', f'{threshold_gb:g}')
@@ -1086,6 +1130,7 @@ def data_usage():
             'admin.traffic.data_usage',
             days=request.args.get('days', 30),
             granularity=granularity,
+            isp_id=selected_isp_id,
         ))
 
     try:
@@ -1095,11 +1140,20 @@ def data_usage():
     if days not in (7, 30, 90):
         days = 30
 
-    summary = query_data_usage_summary(days=days, top_limit=25)
-    # Threshold is always evaluated against rolling 30-day usage
-    monthly_summary = summary if days == 30 else query_data_usage_summary(days=30, top_limit=5)
+    isp_routers = ISPRouter.query.order_by(ISPRouter.id).all()
+    if selected_isp_id is not None and not any(r.id == selected_isp_id for r in isp_routers):
+        selected_isp_id = None
+
+    summary = query_data_usage_summary(days=days, top_limit=25, isp_router_id=selected_isp_id)
+    # Threshold is always evaluated against rolling 30-day usage (scoped to selected ISP if filtered)
+    monthly_summary = (
+        summary if days == 30
+        else query_data_usage_summary(days=30, top_limit=5, isp_router_id=selected_isp_id)
+    )
     alert_cfg = get_data_usage_alert_config()
-    chart_data = query_data_usage_chart(granularity=granularity, max_named_users=7)
+    chart_data = query_data_usage_chart(
+        granularity=granularity, max_named_users=7, isp_router_id=selected_isp_id
+    )
 
     threshold_pct = None
     if alert_cfg['threshold_gb'] > 0:
@@ -1114,5 +1168,7 @@ def data_usage():
         chart_data=chart_data,
         granularities=DATA_USAGE_GRANULARITIES,
         granularity=granularity,
+        isp_routers=isp_routers,
+        selected_isp_id=selected_isp_id,
         format_bytes=format_bytes,
     )

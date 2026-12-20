@@ -42,7 +42,7 @@ sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
 # DESTROY can provide it. Counters (when available) are cumulative per tuple.
 conntrack -E -o extended 2>/dev/null |
 awk -v min="$USER_VLAN_MIN" -v max="$USER_VLAN_MAX" -v extra="$EXTRA_RANGES" '
-function ip2n(ip, a) {
+function ip2n(ip, a, k) {
     if (split(ip,a,".") != 4) return -1
     for (k=1;k<=4;k++) if (a[k] !~ /^[0-9]+$/ || a[k] < 0 || a[k] > 255) return -1
     return ((a[1]*256+a[2])*256+a[3])*256+a[4]

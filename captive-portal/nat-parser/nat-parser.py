@@ -28,6 +28,7 @@ UDM_INSTALL_SCRIPT = os.getenv("UDM_INSTALL_SCRIPT", "/scripts/udm-nat-logger-pe
 ROUTER_SSH_KEY = os.getenv("ROUTER_SSH_KEY", os.getenv("TEL_SSH_KEY", "/config/tel_key"))  # Shared key for all non-UDM routers
 ROUTER_INSTALL_SCRIPT = os.getenv("ROUTER_INSTALL_SCRIPT", "/scripts/tel-nat-logger-install.sh")
 OPNSENSE_INSTALL_SCRIPT = os.getenv("OPNSENSE_INSTALL_SCRIPT", "/scripts/opnsense-nat-logger-install.sh")
+LINUX_5G_INSTALL_SCRIPT = os.getenv("LINUX_5G_INSTALL_SCRIPT", "/scripts/ubuntu-5g-nat-logger-install.sh")
 PORTAL_IP = os.getenv("PORTAL_IP", "")
 USER_VLAN_MIN = os.getenv("USER_VLAN_MIN", "")
 USER_VLAN_MAX = os.getenv("USER_VLAN_MAX", "")
@@ -86,6 +87,7 @@ class NATParser:
         self.active_sessions = {}  # (src_ip, src_port, dst_ip, dst_port) -> session_data
         self.seen_ips = set()  # Track IPs we've seen to trigger updates
         self.cached_routers: list = []       # rows from isp_routers with nat_logger_type != 'none'
+        self.router_ip_to_id: Dict[str, int] = {}
         self.last_router_sync: Optional[datetime] = None
         self.router_last_check: Dict[int, datetime] = {}      # router_id -> last check time
         self.router_last_reinstall: Dict[int, datetime] = {}  # router_id -> last reinstall time
@@ -141,14 +143,20 @@ class NATParser:
             bytes_sent = None
         if bytes_recv is not None and bytes_recv > 9223372036854775807:
             bytes_recv = None
+        # Syslog-ng writes "<ISO-ts> <router_ip> ..." at the start of every line
+        router_ip = None
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and re.match(r'^\d{1,3}(?:\.\d{1,3}){3}$', parts[1]):
+            router_ip = parts[1]
         return (timestamp, src_ip, int(src_port), dst_ip, int(dst_port),
                 wan_src_port, event_match.group(1) if event_match else 'LEGACY',
-                packets, bytes_sent, bytes_recv)
+                packets, bytes_sent, bytes_recv, router_ip)
 
     def process_nat_entry(self, timestamp, src_ip, src_port, dst_ip, dst_port,
                           wan_src_port=None, event_type='LEGACY', actual_packets=None,
-                          bytes_sent=None, bytes_recv=None):
+                          bytes_sent=None, bytes_recv=None, router_ip=None):
         """Use conntrack packet/byte counters, not the number of received syslog lines."""
+        isp_router_id = self.router_ip_to_id.get(router_ip) if router_ip else None
         key = (src_ip, src_port, dst_ip, dst_port)
         session = self.active_sessions.get(key)
         if session:
@@ -161,7 +169,7 @@ class NATParser:
         if session is None:
             self._start_new_session(key, timestamp, wan_src_port,
                                     event_type, actual_packets,
-                                    bytes_sent, bytes_recv)
+                                    bytes_sent, bytes_recv, isp_router_id)
             session = self.active_sessions[key]
         else:
             session['start'] = min(session['start'], timestamp)
@@ -169,6 +177,8 @@ class NATParser:
             session['event_count'] += 1
             if wan_src_port is not None:
                 session['wan_src_port'] = wan_src_port
+            if isp_router_id is not None and session.get('isp_router_id') is None:
+                session['isp_router_id'] = isp_router_id
             if actual_packets is not None:
                 if session['packet_count'] is None:
                     session['packet_count'] = actual_packets
@@ -193,7 +203,7 @@ class NATParser:
 
     def _start_new_session(self, session_key, timestamp,
                            wan_src_port=None, event_type='LEGACY', actual_packets=None,
-                           bytes_sent=None, bytes_recv=None):
+                           bytes_sent=None, bytes_recv=None, isp_router_id=None):
         src_ip, src_port, dst_ip, dst_port = session_key
         self.active_sessions[session_key] = {
             'src_ip': src_ip, 'src_port': src_port,
@@ -204,6 +214,7 @@ class NATParser:
             'packet_count': actual_packets,  # None if no kernel counters
             'bytes_sent': bytes_sent,
             'bytes_received': bytes_recv,
+            'isp_router_id': isp_router_id,
             'start_event_seen': event_type == 'NEW',
             'end_event_seen': event_type == 'DESTROY',
             'conntrack_v2': event_type != 'LEGACY',
@@ -270,8 +281,8 @@ class NATParser:
                          session_end, packet_count, bytes_sent, bytes_received,
                          event_count, wan_src_port,
                          start_event_seen, end_event_seen,
-                         src_mac, switch_iface, switch_host)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         src_mac, switch_iface, switch_host, isp_router_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (src_ip, src_port, dst_ip, dst_port, session_start)
                     DO UPDATE SET
                         session_end = GREATEST(nat_sessions.session_end, EXCLUDED.session_end),
@@ -284,7 +295,8 @@ class NATParser:
                         end_event_seen = nat_sessions.end_event_seen OR EXCLUDED.end_event_seen,
                         src_mac = COALESCE(nat_sessions.src_mac, EXCLUDED.src_mac),
                         switch_iface = COALESCE(nat_sessions.switch_iface, EXCLUDED.switch_iface),
-                        switch_host = COALESCE(nat_sessions.switch_host, EXCLUDED.switch_host)
+                        switch_host = COALESCE(nat_sessions.switch_host, EXCLUDED.switch_host),
+                        isp_router_id = COALESCE(nat_sessions.isp_router_id, EXCLUDED.isp_router_id)
                 """, (
                     session['src_ip'], session['src_port'],
                     session['dst_ip'], session['dst_port'],
@@ -293,6 +305,7 @@ class NATParser:
                     session['bytes_received'], session['event_count'],
                     session['wan_src_port'], session['start_event_seen'],
                     session['end_event_seen'], src_mac, switch_iface, switch_host,
+                    session.get('isp_router_id'),
                 ))
             self.db_conn.commit()
             duration = (session['last_seen'] - session['start']).total_seconds()
@@ -450,8 +463,8 @@ class NATParser:
                              session_end, packet_count, bytes_sent, bytes_received,
                              event_count, wan_src_port,
                              start_event_seen, end_event_seen,
-                             src_mac, switch_iface, switch_host)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                             src_mac, switch_iface, switch_host, isp_router_id)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (src_ip, src_port, dst_ip, dst_port, session_start)
                         DO UPDATE SET
                             session_end = GREATEST(nat_sessions.session_end, EXCLUDED.session_end),
@@ -464,7 +477,8 @@ class NATParser:
                             end_event_seen = nat_sessions.end_event_seen OR EXCLUDED.end_event_seen,
                             src_mac = COALESCE(nat_sessions.src_mac, EXCLUDED.src_mac),
                             switch_iface = COALESCE(nat_sessions.switch_iface, EXCLUDED.switch_iface),
-                            switch_host = COALESCE(nat_sessions.switch_host, EXCLUDED.switch_host)
+                            switch_host = COALESCE(nat_sessions.switch_host, EXCLUDED.switch_host),
+                            isp_router_id = COALESCE(nat_sessions.isp_router_id, EXCLUDED.isp_router_id)
                     """, (
                         session['src_ip'], session['src_port'],
                         session['dst_ip'], session['dst_port'],
@@ -475,6 +489,7 @@ class NATParser:
                         session['end_event_seen'],
                         port_info.get('src_mac'), port_info.get('switch_iface'),
                         port_info.get('switch_host'),
+                        session.get('isp_router_id'),
                     ))
             self.db_conn.commit()
             logger.debug('Flushed %d active sessions', len(self.active_sessions))
@@ -567,19 +582,23 @@ class NATParser:
             logger.error(f"Error processing log file: {e}")
     
     def load_routers(self):
-        """Load ISP routers with nat_logger_type != 'none' from the database."""
+        """Load ISP routers from the database (gateway_ip -> id map and enabled loggers)."""
         try:
             with self.db_conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, name, nat_logger_type, subnet, gateway_ip
                     FROM isp_routers
-                    WHERE nat_logger_type != 'none'
                     ORDER BY id
                 """)
                 rows = cur.fetchall()
             routers = []
+            ip_map = {}
             for row in rows:
                 router_id, name, logger_type, subnet, gateway_ip = row
+                if gateway_ip:
+                    ip_map[gateway_ip.strip()] = router_id
+                if logger_type == 'none':
+                    continue
                 if not gateway_ip:
                     logger.warning(
                         "ISP router id=%s name=%r has empty gateway_ip; skipping",
@@ -594,6 +613,7 @@ class NATParser:
                     'gateway_ip': gateway_ip,
                 })
             self.cached_routers = routers
+            self.router_ip_to_id = ip_map
             self.last_router_sync = datetime.now()
             logger.info(
                 "Loaded %s NAT logger router(s): %s",
@@ -621,6 +641,8 @@ class NATParser:
                 self._check_openwrt_router(router)
             elif router['nat_logger_type'] == 'opnsense':
                 self._check_opnsense_router(router)
+            elif router['nat_logger_type'] == 'linux_5g':
+                self._check_linux_5g_router(router)
             self.router_last_check[rid] = datetime.now()
 
     def _nat_logs_silent(self) -> bool:
@@ -676,7 +698,7 @@ class NATParser:
         seen = set()
         try:
             with self.db_conn.cursor() as cur:
-                cur.execute("SELECT subnet FROM isp_routers WHERE subnet IS NOT NULL AND subnet != ''")
+                cur.execute("SELECT subnet FROM isp_routers WHERE subnet IS NOT NULL AND subnet != '' ORDER BY id")
                 subnets = [row[0] for row in cur.fetchall()]
         except Exception:
             subnets = [r.get('subnet') for r in self.cached_routers if r.get('subnet')]
@@ -874,6 +896,75 @@ class NATParser:
             if result.returncode == 0:
                 logger.info("Successfully reinstalled NAT logger on %s", name)
                 logger.debug(result.stdout.decode())
+            else:
+                logger.error("%s install script failed: %s", name, result.stderr.decode())
+        except subprocess.TimeoutExpired:
+            logger.error("%s connection timed out during reinstall", name)
+        except Exception as e:
+            logger.error("%s reinstall failed: %s", name, e)
+
+    def _check_linux_5g_router(self, router: dict):
+        host = router['gateway_ip']
+        name = router['name']
+        if not os.path.exists(ROUTER_SSH_KEY):
+            logger.warning("Router SSH key not found: %s - skipping %s", ROUTER_SSH_KEY, name)
+            return
+        try:
+            logger.info("Checking NAT logger on %s (%s)...", name, host)
+            result = subprocess.run([
+                "ssh", "-i", ROUTER_SSH_KEY,
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "ConnectTimeout=10",
+                f"root@{host}", "systemctl is-active --quiet bf-nat-logger.service",
+            ], capture_output=True, timeout=10)
+            if result.returncode == 0:
+                logger.info("bf-nat-logger.service active on %s", name)
+            else:
+                logger.warning("bf-nat-logger.service NOT active on %s - attempting reinstall...", name)
+                self._reinstall_linux_5g_router(router)
+        except subprocess.TimeoutExpired:
+            logger.error("%s connection timed out", name)
+        except Exception as e:
+            logger.error("Failed to check %s logger status: %s", name, e)
+
+    def _reinstall_linux_5g_router(self, router: dict):
+        rid = router['id']
+        host = router['gateway_ip']
+        name = router['name']
+        last = self.router_last_reinstall.get(rid)
+        if last and (datetime.now() - last).total_seconds() < REINSTALL_COOLDOWN_SECONDS:
+            remaining = REINSTALL_COOLDOWN_SECONDS - (datetime.now() - last).total_seconds()
+            logger.info("%s reinstall cooldown active (%.0fs remaining)", name, remaining)
+            return
+        self.router_last_reinstall[rid] = datetime.now()
+        if not os.path.exists(ROUTER_SSH_KEY) or not os.path.exists(LINUX_5G_INSTALL_SCRIPT):
+            logger.warning("Missing SSH key or Linux 5G install script for %s", name)
+            return
+        try:
+            logger.info("Copying Linux 5G NAT logger script to %s (%s)...", name, host)
+            result = subprocess.run([
+                "scp", "-i", ROUTER_SSH_KEY,
+                "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                LINUX_5G_INSTALL_SCRIPT, f"root@{host}:/tmp/ubuntu-5g-nat-logger-install.sh",
+            ], capture_output=True, timeout=30)
+            if result.returncode != 0:
+                logger.error("SCP to %s failed: %s", name, result.stderr.decode())
+                return
+            extra_ranges = self._extra_ranges_env()
+            env_prefix = (
+                f"PORTAL_IP='{PORTAL_IP}' "
+                f"USER_VLAN_MIN='{USER_VLAN_MIN}' "
+                f"USER_VLAN_MAX='{USER_VLAN_MAX}' "
+                f"EXTRA_RANGES='{extra_ranges}'"
+            )
+            result = subprocess.run([
+                "ssh", "-i", ROUTER_SSH_KEY,
+                "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                f"root@{host}",
+                f"{env_prefix} bash /tmp/ubuntu-5g-nat-logger-install.sh",
+            ], capture_output=True, timeout=60)
+            if result.returncode == 0:
+                logger.info("Successfully reinstalled NAT logger on %s", name)
             else:
                 logger.error("%s install script failed: %s", name, result.stderr.decode())
         except subprocess.TimeoutExpired:

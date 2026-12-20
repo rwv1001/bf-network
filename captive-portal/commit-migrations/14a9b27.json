@@ -1,0 +1,36 @@
+{
+  "description": "Adds per-ISP data usage attribution (nat_sessions.isp_router_id, data_usage_hourly.isp_router_id), Multi-SIM 5G router management & automatic SIM switching (isp_routers multi-SIM columns), and installer.sh --setup-5g-router mode.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "db": {
+    "up": "commit-migrations/14a9b27-up.sh",
+    "down": "commit-migrations/14a9b27-down.sh",
+    "verify_up": [
+      {"type": "column", "table": "nat_sessions", "column": "isp_router_id"},
+      {"type": "column", "table": "data_usage_hourly", "column": "isp_router_id"},
+      {"type": "column", "table": "isp_routers", "column": "is_multi_sim"},
+      {"type": "column", "table": "isp_routers", "column": "sim_switch_mode"}
+    ],
+    "verify_down": [
+      {"type": "column_absent", "table": "nat_sessions", "column": "isp_router_id"},
+      {"type": "column_absent", "table": "data_usage_hourly", "column": "isp_router_id"},
+      {"type": "column_absent", "table": "isp_routers", "column": "is_multi_sim"}
+    ]
+  },
+  "post_update": {
+    "description": "Rebuild nat-parser (per-ISP attribution + linux_5g support) and restart web (per-ISP Data Usage filter, Multi-SIM ISP Routers UI, and SIM-switch sweeper)",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild nat-parser and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser",
+      "docker compose restart web"
+    ]
+  }
+}

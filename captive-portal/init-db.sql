@@ -154,6 +154,23 @@ CREATE TABLE IF NOT EXISTS isp_routers (
     switch_host VARCHAR(50),
     gateway_ip VARCHAR(45),
     nat_logger_type VARCHAR(20) NOT NULL DEFAULT 'none',
+    is_multi_sim BOOLEAN NOT NULL DEFAULT FALSE,
+    modem_model VARCHAR(50),
+    sim_count INTEGER NOT NULL DEFAULT 2,
+    active_sim INTEGER NOT NULL DEFAULT 1,
+    sim1_apn VARCHAR(100),
+    sim2_apn VARCHAR(100),
+    sim1_label VARCHAR(100),
+    sim2_label VARCHAR(100),
+    sim_slots_json TEXT,
+    sim_switch_mode VARCHAR(20) NOT NULL DEFAULT 'manual',
+    sim_switch_day INTEGER,
+    sim_switch_time VARCHAR(5),
+    sim_quota_gb DOUBLE PRECISION,
+    sim_quota_metric VARCHAR(10) NOT NULL DEFAULT 'total',
+    sim_quota_window VARCHAR(20) NOT NULL DEFAULT 'rolling_30d',
+    sim_billing_day INTEGER NOT NULL DEFAULT 1,
+    sim_last_switched_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT NOW()
 );
 
@@ -239,12 +256,14 @@ CREATE TABLE IF NOT EXISTS nat_sessions (
     switch_iface VARCHAR(100),
     src_mac VARCHAR(17),
     switch_host VARCHAR(255),
+    isp_router_id INTEGER,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT unique_nat_session UNIQUE (src_ip, src_port, dst_ip, dst_port, session_start)
 );
 
 ALTER TABLE nat_sessions ADD COLUMN IF NOT EXISTS bytes_sent BIGINT;
 ALTER TABLE nat_sessions ADD COLUMN IF NOT EXISTS bytes_received BIGINT;
+ALTER TABLE nat_sessions ADD COLUMN IF NOT EXISTS isp_router_id INTEGER;
 
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_src ON nat_sessions(src_ip, src_port, session_end DESC);
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_active ON nat_sessions(src_ip, src_port, session_end);
@@ -253,19 +272,25 @@ CREATE INDEX IF NOT EXISTS idx_nat_sessions_dst ON nat_sessions(dst_ip, dst_port
 CREATE INDEX IF NOT EXISTS idx_nat_sessions_metered_start
     ON nat_sessions(session_start DESC)
     WHERE bytes_sent IS NOT NULL OR bytes_received IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_nat_sessions_isp_metered_start
+    ON nat_sessions(isp_router_id, session_start DESC)
+    WHERE bytes_sent IS NOT NULL OR bytes_received IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS data_usage_hourly (
     bucket_hour TIMESTAMP NOT NULL,
+    isp_router_id INTEGER NOT NULL DEFAULT 0,
     user_id INTEGER NOT NULL DEFAULT 0,
     user_email VARCHAR(255) NOT NULL DEFAULT '',
     user_name VARCHAR(255) NOT NULL DEFAULT '',
     upload_bytes BIGINT NOT NULL DEFAULT 0,
     download_bytes BIGINT NOT NULL DEFAULT 0,
     sessions BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (bucket_hour, user_id, user_email)
+    PRIMARY KEY (bucket_hour, isp_router_id, user_id, user_email)
 );
 CREATE INDEX IF NOT EXISTS idx_data_usage_hourly_bucket
     ON data_usage_hourly (bucket_hour DESC);
+CREATE INDEX IF NOT EXISTS idx_data_usage_hourly_isp_bucket
+    ON data_usage_hourly (isp_router_id, bucket_hour DESC);
 
 -- Generic updated_at trigger function (used by dns_resolutions and others)
 CREATE OR REPLACE FUNCTION update_updated_at_column()

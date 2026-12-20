@@ -298,6 +298,8 @@ function showPushBanner(msg, type) {
                         <span class="badge-trust">OpenWRT</span>
                     {% elif router.nat_logger_type == 'opnsense' %}
                         <span class="badge-trust">OPNsense</span>
+                    {% elif router.nat_logger_type == 'linux_5g' %}
+                        <span class="badge-trust">5G Router{% if router.is_multi_sim %} (SIM {{ router.active_sim }}){% endif %}</span>
                     {% else %}
                         <span style="color:#999">—</span>
                     {% endif %}
@@ -382,9 +384,16 @@ function showPushBanner(msg, type) {
                                 <option value="udm"  {% if router.nat_logger_type == 'udm'  %}selected{% endif %}>UDM (UniFi Dream Machine)</option>
                                 <option value="openwrt" {% if router.nat_logger_type == 'openwrt' %}selected{% endif %}>OpenWRT / Teltonika</option>
                                 <option value="opnsense" {% if router.nat_logger_type == 'opnsense' %}selected{% endif %}>OPNsense</option>
+                                <option value="linux_5g" {% if router.nat_logger_type == 'linux_5g' %}selected{% endif %}>Ubuntu / Pi OS Multi-SIM 5G Router</option>
                             </select>
                         </div>
-                        <div class="router-hint" id="nat-hint-edit-{{ router.id }}" style="display:{% if router.nat_logger_type in ('openwrt', 'opnsense') %}block{% else %}none{% endif %}">
+                        <div class="form-group" style="display:flex;align-items:center;gap:6px;padding-top:20px;">
+                            <input type="hidden" name="is_multi_sim_present" value="1">
+                            <input type="checkbox" id="edit-multi-sim-{{ router.id }}" name="is_multi_sim" value="1"
+                                   {% if router.is_multi_sim %}checked{% endif %}>
+                            <label for="edit-multi-sim-{{ router.id }}" style="margin:0;">Multi-SIM 5G Router</label>
+                        </div>
+                        <div class="router-hint" id="nat-hint-edit-{{ router.id }}" style="display:{% if router.nat_logger_type in ('openwrt', 'opnsense', 'linux_5g') %}block{% else %}none{% endif %}">
                             <strong>Copy the shared SSH key to this router (run on the Pi):</strong><br>
                             <code>ssh-copy-id -i /home/admin/.ssh/tel_key.pub root@{{ router.gateway_ip }}</code>
                             <div style="margin-top:6px">
@@ -457,7 +466,12 @@ function showPushBanner(msg, type) {
                     <option value="udm">UDM (UniFi Dream Machine)</option>
                     <option value="openwrt">OpenWRT / Teltonika</option>
                     <option value="opnsense">OPNsense</option>
+                    <option value="linux_5g">Ubuntu / Pi OS Multi-SIM 5G Router</option>
                 </select>
+            </div>
+            <div class="form-group" style="display:flex;align-items:center;gap:6px;padding-top:20px;">
+                <input type="checkbox" id="add-multi-sim" name="is_multi_sim" value="1">
+                <label for="add-multi-sim" style="margin:0;">Multi-SIM 5G Router</label>
             </div>
             <div class="router-hint" id="nat-hint-add" style="display:none">
                 ⚠️ <strong>Copy the shared SSH key to this router (run on the Pi):</strong><br>
@@ -476,6 +490,182 @@ function showPushBanner(msg, type) {
             </div>
         </form>
     </div>
+
+    {% if multi_sim_routers %}
+    <div class="isp-card" style="margin-top: 24px;">
+        <h2>Multi-SIM 5G Router Control &amp; Auto-Switch Policies</h2>
+        <p style="font-size: 13px; color: #555; margin-top: 0;">
+            Manage dual-SIM Quectel RM520N-GL / RM502Q-AE routers (Waveshare USB 3.2 Dual-SIM board).
+            Switch SIMs manually, on a monthly night schedule, or automatically when a quota is exceeded.
+        </p>
+
+        {% for r in multi_sim_routers %}
+        {% set u = multi_sim_usage.get(r.id) %}
+        {% set slots = multi_sim_slots.get(r.id, []) %}
+        <div style="border: 1px solid #d1d5db; border-radius: 8px; padding: 16px 18px; margin-bottom: 18px; background: #fafbfd;">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+                <div>
+                    <strong style="font-size: 16px;">{{ r.name }}</strong>
+                    <span class="mono" style="margin-left:8px; color:#555;">{{ r.gateway_ip }} &middot; VLAN {{ r.vlan_id }}</span>
+                    {% if r.modem_model %}
+                    <span class="badge-trust" style="margin-left:8px;">{{ r.modem_model }}</span>
+                    {% endif %}
+                    <span class="badge-trust" style="margin-left:6px; background:#e0e7ff; color:#3730a3;">
+                        Active: SIM {{ r.active_sim }} of {{ r.sim_count }}
+                    </span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                    <form method="POST" style="display:inline;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="action" value="check_sim_status">
+                        <input type="hidden" name="router_id" value="{{ r.id }}">
+                        <button type="submit" class="btn btn-secondary btn-sm">Detect Modems / Refresh Status</button>
+                    </form>
+                    <a href="{{ url_for('admin.traffic.data_usage', isp_id=r.id) }}" class="btn btn-secondary btn-sm">View ISP Usage</a>
+                </div>
+            </div>
+
+            <!-- Radio-button SIM selector across all Waveshare boards plugged into this router -->
+            <form method="POST" style="margin-bottom:14px; padding:10px 12px; background:#fff; border:1px solid #e2e8f0; border-radius:6px;"
+                  onsubmit="return confirm('Switch {{ r.name }} to the selected SIM? Internet on this ISP will pause for ~20-30 seconds.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="switch_sim">
+                <input type="hidden" name="router_id" value="{{ r.id }}">
+                <div style="font-size:13px; font-weight:600; color:#334155; margin-bottom:8px;">Select Active SIM:</div>
+                <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                    {% for sl in slots %}
+                    <label style="display:inline-flex; align-items:center; gap:6px; padding:6px 11px; border-radius:6px; cursor:pointer; font-size:13px; border:1px solid {{ '#667eea' if r.active_sim == sl.slot else '#cbd5e1' }}; background:{{ '#eef2ff' if r.active_sim == sl.slot else '#f8fafc' }};">
+                        <input type="radio" name="target_sim" value="{{ sl.slot }}" {% if r.active_sim == sl.slot %}checked{% endif %}>
+                        <span><strong>SIM {{ sl.slot }}</strong>: {{ sl.label }}</span>
+                        <span style="font-size:11px; color:#64748b;">(Board {{ sl.board }}, UIM{{ sl.board_slot }})</span>
+                        {% if not sl.enabled %}<span style="font-size:11px; color:#94a3b8;">[auto-skip]</span>{% endif %}
+                    </label>
+                    {% endfor %}
+                    <button type="submit" class="btn btn-primary btn-sm">Switch to Selected SIM</button>
+                </div>
+            </form>
+
+            {% if u %}
+            <div style="font-size:13px; color:#334155; margin-bottom:12px; padding:8px 12px; background:#fff; border:1px solid #e2e8f0; border-radius:6px;">
+                <strong>Current Period Usage on {{ r.name }}</strong> (since {{ u.since_dt.strftime('%Y-%m-%d %H:%M UTC') }}):
+                Down <strong>{{ u.download_str }}</strong> &middot;
+                Up <strong>{{ u.upload_str }}</strong> &middot;
+                Total <strong>{{ u.total_str }}</strong>
+                {% if r.sim_quota_gb %}
+                    &middot; Quota ({{ r.sim_quota_metric }}): <strong>{{ '%.2f'|format(u.metric_gb) }} / {{ '%g'|format(r.sim_quota_gb) }} GB</strong>
+                {% endif %}
+                {% if r.sim_last_switched_at %}
+                    &middot; Last switch: {{ r.sim_last_switched_at.strftime('%Y-%m-%d %H:%M UTC') }}
+                {% endif %}
+            </div>
+            {% endif %}
+
+            <form method="POST">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="update_sim_policy">
+                <input type="hidden" name="router_id" value="{{ r.id }}">
+
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap:12px; align-items:end; margin-bottom:14px;">
+                    <div class="form-group" style="margin:0;">
+                        <label>Total SIM Slots (2 per board)</label>
+                        <select name="sim_count">
+                            {% for cnt in [2, 4, 6, 8] %}
+                            <option value="{{ cnt }}" {% if r.sim_count == cnt %}selected{% endif %}>{{ cnt }} SIMs ({{ cnt // 2 }} board{{ 's' if cnt > 2 else '' }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Auto-Switch Mode</label>
+                        <select name="sim_switch_mode">
+                            <option value="manual" {% if r.sim_switch_mode == 'manual' %}selected{% endif %}>Manual only</option>
+                            <option value="periodic" {% if r.sim_switch_mode == 'periodic' %}selected{% endif %}>Periodic (monthly schedule)</option>
+                            <option value="quota" {% if r.sim_switch_mode == 'quota' %}selected{% endif %}>Quota exceeded</option>
+                            <option value="both" {% if r.sim_switch_mode == 'both' %}selected{% endif %}>Both (periodic OR quota)</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Periodic Day (1–28)</label>
+                        <input type="number" name="sim_switch_day" min="1" max="28" value="{{ r.sim_switch_day or '' }}" placeholder="e.g. 1">
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Periodic Time (UTC)</label>
+                        <input type="time" name="sim_switch_time" value="{{ r.sim_switch_time or '03:00' }}">
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Quota Limit (GB)</label>
+                        <input type="number" name="sim_quota_gb" step="0.1" min="0" value="{{ '%g'|format(r.sim_quota_gb) if r.sim_quota_gb else '' }}" placeholder="e.g. 600">
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Quota Metric</label>
+                        <select name="sim_quota_metric">
+                            <option value="total" {% if r.sim_quota_metric == 'total' %}selected{% endif %}>Total (Down + Up)</option>
+                            <option value="download" {% if r.sim_quota_metric == 'download' %}selected{% endif %}>Download only</option>
+                            <option value="upload" {% if r.sim_quota_metric == 'upload' %}selected{% endif %}>Upload only</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Quota Window</label>
+                        <select name="sim_quota_window">
+                            <option value="rolling_30d" {% if r.sim_quota_window == 'rolling_30d' %}selected{% endif %}>Rolling 30 days</option>
+                            <option value="billing_cycle" {% if r.sim_quota_window == 'billing_cycle' %}selected{% endif %}>Monthly billing cycle</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Billing Reset Day (1–28)</label>
+                        <input type="number" name="sim_billing_day" min="1" max="28" value="{{ r.sim_billing_day or 1 }}">
+                    </div>
+
+                    <div class="form-group" style="margin:0;">
+                        <label>Modem Model(s)</label>
+                        <input type="text" name="modem_model" value="{{ r.modem_model or '' }}" placeholder="RM520N-GL / RM502Q-AE">
+                    </div>
+                </div>
+
+                <div style="overflow-x:auto; margin-bottom:12px;">
+                    <table style="width:100%; border-collapse:collapse; font-size:13px; background:#fff; border:1px solid #e2e8f0;">
+                        <thead>
+                            <tr style="background:#f1f5f9;">
+                                <th style="padding:7px 10px; text-align:left;">Slot</th>
+                                <th style="padding:7px 10px; text-align:left;">Board / UIM</th>
+                                <th style="padding:7px 10px; text-align:left;">SIM Label</th>
+                                <th style="padding:7px 10px; text-align:left;">APN (optional)</th>
+                                <th style="padding:7px 10px; text-align:center;">Include in Auto-Switch</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for sl in slots %}
+                            <tr style="border-top:1px solid #e2e8f0;">
+                                <td style="padding:6px 10px;"><strong>SIM {{ sl.slot }}</strong></td>
+                                <td style="padding:6px 10px; color:#64748b;">Board {{ sl.board }} &middot; UIM{{ sl.board_slot }}</td>
+                                <td style="padding:6px 10px;">
+                                    <input type="text" name="slot_{{ sl.slot }}_label" value="{{ sl.label }}" style="width:100%; min-width:140px;">
+                                </td>
+                                <td style="padding:6px 10px;">
+                                    <input type="text" name="slot_{{ sl.slot }}_apn" value="{{ sl.apn }}" placeholder="auto" style="width:100%; min-width:130px;">
+                                </td>
+                                <td style="padding:6px 10px; text-align:center;">
+                                    <input type="hidden" name="slot_{{ sl.slot }}_present" value="1">
+                                    <input type="checkbox" name="slot_{{ sl.slot }}_enabled" value="1" {% if sl.enabled %}checked{% endif %}>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                <button type="submit" class="btn btn-primary btn-sm">Save SIM Policy &amp; Slots</button>
+            </form>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
 </div>
 
 <script>
@@ -530,7 +720,7 @@ function updateNatHint(key) {
         hintBox = document.getElementById('nat-hint-' + key);
     }
     if (!selType || !hintBox) return;
-    hintBox.style.display = (selType.value === 'openwrt' || selType.value === 'opnsense') ? 'block' : 'none';
+    hintBox.style.display = (selType.value === 'openwrt' || selType.value === 'opnsense' || selType.value === 'linux_5g') ? 'block' : 'none';
 }
 
 function toggleEdit(id) {
