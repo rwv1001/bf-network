@@ -1,0 +1,21 @@
+{
+  "description": "Closes read-only DB transactions in nat-parser and dns-parser so they cannot block DDL migrations, adds SSE keepalives and lock_timeout to firmware migrations, and improves graceful disconnect recovery on the firmware streaming page.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "post_update": {
+    "description": "Rebuild nat-parser and dns-parser (fix idle-in-transaction locks) and restart web (SSE keepalives, migration lock protection, graceful disconnect UI)",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser dns-parser",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild nat-parser and dns-parser and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps nat-parser dns-parser",
+      "docker compose restart web"
+    ]
+  }
+}

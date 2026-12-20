@@ -13,7 +13,9 @@ Routes:
 import json
 import logging
 import os
+import queue
 import subprocess
+import threading
 
 from flask import (
     Blueprint, Response, flash, jsonify, redirect,
@@ -241,6 +243,82 @@ def _remove_env_vars(keys) -> None:
         new_lines.append(line)
     with open(env_path, 'w') as f:
         f.writelines(new_lines)
+
+
+def _migration_env(base_env, lock_timeout='30s'):
+    """Return subprocess env with a PostgreSQL lock_timeout for DDL migrations."""
+    env = dict(base_env)
+    existing = (env.get('PGOPTIONS') or '').strip()
+    if 'lock_timeout' not in existing:
+        opt = f'-c lock_timeout={lock_timeout}'
+        env['PGOPTIONS'] = f'{existing} {opt}'.strip() if existing else opt
+    return env
+
+
+def _clear_idle_in_transaction_sessions(min_age_seconds=5):
+    """Terminate stale idle-in-transaction DB sessions so DDL migrations don't hang."""
+    try:
+        from extensions import db
+        from sqlalchemy import text
+        rows = db.session.execute(
+            text(
+                "SELECT pid, pg_terminate_backend(pid) "
+                "FROM pg_stat_activity "
+                "WHERE datname = current_database() "
+                "  AND state = 'idle in transaction' "
+                "  AND xact_start < now() - (:age * interval '1 second') "
+                "  AND pid <> pg_backend_pid()"
+            ),
+            {'age': int(min_age_seconds)},
+        ).fetchall()
+        db.session.commit()
+        db.session.remove()
+        return sum(1 for row in rows if row[1])
+    except Exception as exc:
+        logger.warning('Could not clear idle-in-transaction sessions: %s', exc)
+        try:
+            from extensions import db
+            db.session.remove()
+        except Exception:
+            pass
+        return 0
+
+
+def _stream_subprocess(cmd, cwd=None, env=None, keepalive_interval=10.0):
+    """Stream subprocess output as SSE data lines with periodic keepalive comments."""
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1, cwd=cwd, env=env,
+    )
+    line_queue = queue.Queue()
+
+    def _reader():
+        try:
+            for ln in proc.stdout:
+                line_queue.put(ln.rstrip())
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            line_queue.put(None)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+
+    while True:
+        try:
+            item = line_queue.get(timeout=keepalive_interval)
+        except queue.Empty:
+            yield ": keepalive\n\n"
+            continue
+        if item is None:
+            break
+        yield f"data: {item}\n\n"
+
+    reader_thread.join(timeout=5)
+    proc.wait()
+    return proc.returncode
 
 
 def _run_db_verify_check(check: dict) -> dict:
@@ -505,14 +583,17 @@ def stream(action):
             return f"data: {line}\n\n"
 
         def stream_proc(cmd, cwd=None, env=None):
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, cwd=cwd, env=(env or script_env),
-            )
-            for ln in proc.stdout:
-                yield emit(ln.rstrip())
-            proc.wait()
-            return proc.returncode
+            return (yield from _stream_subprocess(cmd, cwd=cwd, env=(env or script_env)))
+
+        def run_migration(script_path):
+            cleared = _clear_idle_in_transaction_sessions()
+            if cleared:
+                yield emit(f"Cleared {cleared} stale idle-in-transaction DB session(s) before migration.")
+            return (yield from stream_proc(
+                ['/bin/bash', script_path],
+                cwd=os.path.join(git_repo_dir, 'captive-portal'),
+                env=_migration_env(script_env),
+            ))
 
         try:
             status_result = _run_firmware_script('status')
@@ -560,10 +641,7 @@ def stream(action):
                         yield emit(f"ERROR: Migration script not found: {db_script}")
                         yield emit("__EXIT__:1")
                         return
-                    rc = yield from stream_proc(
-                        ['/bin/bash', script_path],
-                        cwd=os.path.join(git_repo_dir, 'captive-portal'),
-                    )
+                    rc = yield from run_migration(script_path)
                     if rc != 0:
                         yield emit(f"ERROR: Migration {db_script} failed — aborting.")
                         yield emit("__EXIT__:1")
@@ -602,10 +680,7 @@ def stream(action):
                         yield emit(f"ERROR: Migration script not found: {db_script}")
                         yield emit("__EXIT__:1")
                         return
-                    rc = yield from stream_proc(
-                        ['/bin/bash', script_path],
-                        cwd=os.path.join(git_repo_dir, 'captive-portal'),
-                    )
+                    rc = yield from run_migration(script_path)
                     if rc != 0:
                         yield emit(f"ERROR: Rollback migration {db_script} failed — aborting.")
                         yield emit("__EXIT__:1")
@@ -684,10 +759,7 @@ def stream(action):
                             yield emit(f"ERROR: Migration script not found: {db_script}")
                             yield emit("__EXIT__:1")
                             return
-                        rc = yield from stream_proc(
-                            ['/bin/bash', sp],
-                            cwd=os.path.join(git_repo_dir, 'captive-portal'),
-                        )
+                        rc = yield from run_migration(sp)
                         if rc != 0:
                             yield emit(f"ERROR: Migration {db_script} failed — aborting.")
                             yield emit("__EXIT__:1")

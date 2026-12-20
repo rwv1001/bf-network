@@ -248,8 +248,13 @@ class NATParser:
                 )
                 for row in cur.fetchall():
                     mac_to_port[row[0]] = {'switch_iface': row[1], 'switch_host': row[2]}
+            self.db_conn.commit()
         except Exception as e:
             logger.debug(f"mac_port_cache lookup failed: {e}")
+            try:
+                self.db_conn.rollback()
+            except Exception:
+                pass
 
         # Step 3: Combine into IP-keyed result
         result = {}
@@ -385,8 +390,8 @@ class NATParser:
                         updated_count += 1
                         logger.info(f"Updated IP lease: {mac} -> {ip}")
 
+                self.db_conn.commit()
                 if updated_count > 0:
-                    self.db_conn.commit()
                     logger.info(f"Device IP sync complete: updated {updated_count} leases")
                 else:
                     logger.info(f"Checked {len(ips_to_check)} IPs, no updates needed")
@@ -591,6 +596,7 @@ class NATParser:
                     ORDER BY id
                 """)
                 rows = cur.fetchall()
+            self.db_conn.commit()
             routers = []
             ip_map = {}
             for row in rows:
@@ -622,6 +628,10 @@ class NATParser:
             )
         except Exception as e:
             logger.error("Failed to load routers from DB: %s", e)
+            try:
+                self.db_conn.rollback()
+            except Exception:
+                pass
 
     def check_all_routers(self):
         """Check all configured ISP routers and reinstall loggers as needed."""
@@ -700,7 +710,12 @@ class NATParser:
             with self.db_conn.cursor() as cur:
                 cur.execute("SELECT subnet FROM isp_routers WHERE subnet IS NOT NULL AND subnet != '' ORDER BY id")
                 subnets = [row[0] for row in cur.fetchall()]
+            self.db_conn.commit()
         except Exception:
+            try:
+                self.db_conn.rollback()
+            except Exception:
+                pass
             subnets = [r.get('subnet') for r in self.cached_routers if r.get('subnet')]
         for raw in subnets:
             try:

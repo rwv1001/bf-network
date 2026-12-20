@@ -37,8 +37,41 @@ Firmware {{ action|title }} — Running
         margin-right: 6px;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .status-ok  { color: #38a169; font-weight: bold; }
-    .status-err { color: #e53e3e; font-weight: bold; }
+    .status-ok   { color: #38a169; font-weight: bold; }
+    .status-warn { color: #b7791f; font-weight: bold; }
+    .status-err  { color: #e53e3e; font-weight: bold; }
+    .log-actions {
+        display: none;
+        margin-top: 14px;
+        gap: 10px;
+        flex-wrap: wrap;
+        align-items: center;
+    }
+    .btn-return {
+        display: inline-block;
+        padding: 9px 18px;
+        font-size: 14px;
+        font-weight: bold;
+        border-radius: 5px;
+        text-decoration: none;
+        cursor: pointer;
+        border: none;
+        background: #4a5568;
+        color: #fff;
+    }
+    .btn-return:hover { background: #2d3748; color: #fff; }
+    .btn-retry {
+        display: none;
+        padding: 9px 16px;
+        font-size: 14px;
+        font-weight: bold;
+        border-radius: 5px;
+        cursor: pointer;
+        border: 1px solid #cbd5e0;
+        background: #fff;
+        color: #2d3748;
+    }
+    .btn-retry:hover { background: #edf2f7; }
 </style>
 {% endblock %}
 
@@ -55,16 +88,89 @@ Firmware {{ action|title }} — Running
 
 <div id="log-output"></div>
 <p id="log-done" style="display:none; margin-top:10px;"></p>
+<div id="log-actions" class="log-actions">
+    <a href="{{ url_for('admin.firmware.admin_firmware') }}" class="btn-return">&#8592; Return to Firmware Management</a>
+    <button type="button" id="btn-check-health" class="btn-retry">&#8635; Check Portal Status</button>
+</div>
 
 <script>
 (function() {
-    const output   = document.getElementById('log-output');
-    const spinner  = document.getElementById('log-spinner');
-    const donePara = document.getElementById('log-done');
+    const output      = document.getElementById('log-output');
+    const spinner     = document.getElementById('log-spinner');
+    const donePara    = document.getElementById('log-done');
+    const actionsRow  = document.getElementById('log-actions');
+    const checkBtn    = document.getElementById('btn-check-health');
 
     const action = {{ action | tojson }};
     const evtSource = new EventSource('/admin/firmware/stream/' + action);
     let selfRestart = false;
+    let finished = false;
+
+    function showActions(allowHealthCheck) {
+        actionsRow.style.display = 'flex';
+        checkBtn.style.display = allowHealthCheck ? 'inline-block' : 'none';
+    }
+
+    function checkHealthOnce(onOk, onFail) {
+        fetch('/health', {cache: 'no-store'})
+            .then(function(r) {
+                if (r.ok) { onOk(); } else { onFail(); }
+            })
+            .catch(onFail);
+    }
+
+    function pollUnexpectedDisconnect() {
+        let attempts = 0;
+        const maxAttempts = 5;
+        const intervalMs = 3000;
+
+        donePara.className = 'status-warn';
+        donePara.style.display = 'block';
+        donePara.textContent = '⚠ Live log stream interrupted — checking portal status…';
+
+        function step() {
+            attempts += 1;
+            checkHealthOnce(
+                function() {
+                    donePara.className = 'status-warn';
+                    donePara.textContent =
+                        '⚠ The live log stream was interrupted, but the portal is online. ' +
+                        'Return to Firmware Management to verify the current commit and any pending instructions.';
+                    showActions(false);
+                },
+                function() {
+                    if (attempts < maxAttempts) {
+                        donePara.textContent =
+                            '⚠ Live log stream interrupted — waiting for portal to respond (' +
+                            attempts + '/' + maxAttempts + ')…';
+                        setTimeout(step, intervalMs);
+                    } else {
+                        donePara.className = 'status-err';
+                        donePara.textContent =
+                            '✗ The live log stream was interrupted and the portal is not responding. ' +
+                            'It may still be restarting — wait a moment and check status or return to Firmware Management.';
+                        showActions(true);
+                    }
+                }
+            );
+        }
+
+        step();
+    }
+
+    checkBtn.addEventListener('click', function() {
+        checkBtn.disabled = true;
+        checkHealthOnce(
+            function() {
+                window.location.href = '/admin/firmware';
+            },
+            function() {
+                checkBtn.disabled = false;
+                donePara.className = 'status-err';
+                donePara.textContent = '✗ Portal is still not responding. Please wait a few seconds and try again.';
+            }
+        );
+    });
 
     evtSource.onmessage = function(e) {
         const line = e.data;
@@ -74,6 +180,7 @@ Firmware {{ action|title }} — Running
         }
 
         if (line.startsWith('__EXIT__:')) {
+            finished = true;
             evtSource.close();
             spinner.style.display = 'none';
             const code = parseInt(line.split(':')[1], 10);
@@ -90,9 +197,10 @@ Firmware {{ action|title }} — Running
                     });
                 return;
             }
-            donePara.textContent = '✗ Operation failed (exit code ' + code + '). Check the log above.';
+            donePara.textContent = '✗ Operation failed (exit code ' + code + '). Check the log above, then return to Firmware Management.';
             donePara.className = 'status-err';
             donePara.style.display = 'block';
+            showActions(false);
             return;
         }
 
@@ -101,6 +209,9 @@ Firmware {{ action|title }} — Running
     };
 
     evtSource.onerror = function() {
+        if (finished) {
+            return;
+        }
         evtSource.close();
         spinner.style.display = 'none';
 
@@ -121,34 +232,29 @@ Firmware {{ action|title }} — Running
                     donePara.textContent = '✗ Container did not come back after ' + TIMEOUT +
                         's. Please check the server.';
                     donePara.className = 'status-err';
+                    showActions(true);
                     return;
                 }
 
-                fetch('/health', {cache: 'no-store'})
-                    .then(function(r) {
-                        if (r.ok) {
-                            donePara.textContent = '✓ Container is back — loading firmware page…';
-                            fetch('/admin/firmware/mark-done/' + action, {method: 'POST', headers: {'X-CSRFToken': document.querySelector('meta[name=csrf-token]').content}})
-                                .finally(function() {
-                                    window.location.href = '/admin/firmware?show_restart=1';
-                                });
-                        } else {
-                            elapsed += POLL_INTERVAL / 1000;
-                            setTimeout(poll, POLL_INTERVAL);
-                        }
-                    })
-                    .catch(function() {
+                checkHealthOnce(
+                    function() {
+                        donePara.textContent = '✓ Container is back — loading firmware page…';
+                        fetch('/admin/firmware/mark-done/' + action, {method: 'POST', headers: {'X-CSRFToken': document.querySelector('meta[name=csrf-token]').content}})
+                            .finally(function() {
+                                window.location.href = '/admin/firmware?show_restart=1';
+                            });
+                    },
+                    function() {
                         elapsed += POLL_INTERVAL / 1000;
                         setTimeout(poll, POLL_INTERVAL);
-                    });
+                    }
+                );
             };
 
             // Short initial delay to let the container fully stop before we start polling
             setTimeout(poll, 2000);
         } else {
-            donePara.textContent = '✗ Connection lost. The operation may still be running.';
-            donePara.className = 'status-err';
-            donePara.style.display = 'block';
+            pollUnexpectedDisconnect();
         }
     };
 })();

@@ -213,7 +213,8 @@ class DNSParser:
                         
                         self.db_conn.commit()
                         logger.debug(f"Updated: {domain} -> {ip} (gap: {time_since_last/3600:.1f}h)")
-                    # else: Skip update, within deduplication window
+                    else:
+                        self.db_conn.commit()
                 else:
                     # Insert new resolution
                     cur.execute("""
@@ -377,6 +378,7 @@ class DNSParser:
                 if row:
                     self._pihole_last_cursor = row[0]
                     logger.info("Pi-Hole poller resuming after query id %d", self._pihole_last_cursor)
+            self.db_conn.commit()
         except Exception as e:
             logger.error("Failed to load Pi-Hole cursor: %s", e)
             try:
@@ -425,8 +427,10 @@ class DNSParser:
                         """, (mac_str,))
                     dev_row = cur.fetchone()
                     if dev_row:
+                        self.db_conn.commit()
                         return dev_row[0], dev_row[1], dev_row[2]
                     # Lease exists but device not in portal DB (e.g. unregistered)
+                    self.db_conn.commit()
                     return None, None, mac_str
 
                 # Fallback: use cached ip_address field; prefer most recently seen
@@ -444,6 +448,7 @@ class DNSParser:
                     LIMIT 1
                     """, (client_ip,))
                 row = cur.fetchone()
+                self.db_conn.commit()
                 if row:
                     return row[0], row[1], row[2]
         except Exception as e:
