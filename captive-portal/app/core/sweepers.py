@@ -7,6 +7,7 @@ Background sweeper threads.
 - Startup hooks called from create_app()
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -231,84 +232,94 @@ def start_ip_lease_sweeper(app) -> None:
 # Startup hooks (called from create_app)
 # ---------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def _pg_advisory_lock(app, lock_id: int):
+    """Acquire a session-level PostgreSQL advisory lock on a dedicated connection.
+
+    Keeping the same connection checked out until pg_advisory_unlock() guarantees
+    the unlock runs on the connection that owns the lock (preventing Postgres
+    'you don't own a lock of type ExclusiveLock' warnings and leaked locks on
+    pooled connections), while committing immediately so no transaction is left
+    idle-in-transaction.
+    """
+    conn = None
+    acquired = False
+    try:
+        with app.app_context():
+            from extensions import db
+            from sqlalchemy import text
+            conn = db.engine.connect()
+            acquired = bool(
+                conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_id}).scalar()
+            )
+            conn.commit()
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+        raise
+
+    try:
+        yield acquired
+    finally:
+        if conn is not None:
+            try:
+                if acquired:
+                    from sqlalchemy import text
+                    conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_id})
+                    conn.commit()
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 def startup_switch_discovery(app) -> None:
     """Trigger switch port discovery in a background thread shortly after startup."""
 
     def _run():
         time.sleep(5 + (os.getpid() % 4))
 
-        lock_acquired = False
-
-        # Phase 1: acquire the advisory lock and check whether discovery is needed.
         try:
-            with app.app_context():
-                from extensions import db
-                from datetime import datetime, timedelta
-                from sqlalchemy import text
+            with _pg_advisory_lock(app, 99001) as lock_acquired:
+                if not lock_acquired:
+                    logger.info("Switch discovery lock held by another worker, skipping")
+                    return
 
-                try:
-                    lock_acquired = db.session.execute(
-                        text("SELECT pg_try_advisory_lock(99001)")
-                    ).scalar()
+                with app.app_context():
+                    from extensions import db
+                    from datetime import datetime, timedelta
+                    from sqlalchemy import text
+                    try:
+                        cutoff = datetime.utcnow() - timedelta(hours=24)
+                        fresh = db.session.execute(
+                            text(
+                                "SELECT 1 FROM switch_ports "
+                                "WHERE last_discovered > :cutoff LIMIT 1"
+                            ),
+                            {"cutoff": cutoff},
+                        ).fetchone()
+                    finally:
+                        db.session.remove()
 
-                    if not lock_acquired:
-                        logger.info("Switch discovery lock held by another worker, skipping")
-                        return
+                if fresh:
+                    logger.info("Switch port discovery skipped – data is already fresh")
+                    return
 
-                    cutoff = datetime.utcnow() - timedelta(hours=24)
-                    fresh = db.session.execute(
-                        text(
-                            "SELECT 1 FROM switch_ports "
-                            "WHERE last_discovered > :cutoff LIMIT 1"
-                        ),
-                        {"cutoff": cutoff},
-                    ).fetchone()
-
-                    if fresh:
-                        logger.info("Switch port discovery skipped – data is already fresh")
-                        db.session.execute(text("SELECT pg_advisory_unlock(99001)"))
-                        db.session.commit()
-                        lock_acquired = False
-                        return
-
-                finally:
-                    db.session.remove()
-
-        except Exception as exc:
-            logger.warning("Switch discovery startup: could not acquire/check lock: %s", exc)
-            return
-
-        # Phase 2: do the actual discovery inside an app context.
-        try:
-            logger.info("Background switch port discovery starting…")
-
-            with app.app_context():
-                from blueprints.admin.switch_ports import refresh_switch_ports
-
-                results = refresh_switch_ports()
-
-                for host, result in results.items():
-                    logger.info("Switch discovery %s: %s", host, result)
-
+                logger.info("Background switch port discovery starting…")
+                with app.app_context():
+                    from blueprints.admin.switch_ports import refresh_switch_ports
+                    results = refresh_switch_ports()
+                    for host, result in results.items():
+                        logger.info("Switch discovery %s: %s", host, result)
         except Exception as exc:
             logger.warning("Background switch port discovery error: %s", exc)
-
-        # Phase 3: release the advisory lock if this thread acquired it.
-        finally:
-            if lock_acquired:
-                try:
-                    with app.app_context():
-                        from extensions import db
-                        from sqlalchemy import text
-
-                        try:
-                            db.session.execute(text("SELECT pg_advisory_unlock(99001)"))
-                            db.session.commit()
-                        finally:
-                            db.session.remove()
-
-                except Exception:
-                    pass
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -358,38 +369,18 @@ def startup_refresh_ap_poe(app) -> None:
     """
     def _run():
         time.sleep(15 + (os.getpid() % 4))  # after discovery
-        lock_acquired = False
         try:
-            with app.app_context():
-                from extensions import db
-                from sqlalchemy import text
-                try:
-                    lock_acquired = db.session.execute(
-                        text("SELECT pg_try_advisory_lock(99004)")
-                    ).scalar()
-                finally:
-                    db.session.remove()
-            if not lock_acquired:
-                logger.info("Startup AP PoE lock held by another worker, skipping")
-                return
+            with _pg_advisory_lock(app, 99004) as lock_acquired:
+                if not lock_acquired:
+                    logger.info("Startup AP PoE lock held by another worker, skipping")
+                    return
 
-            with app.app_context():
-                from blueprints.admin.switch_ports import refresh_ap_poe
-                logger.info("Startup: checking AP PoE fingerprints against SWITCH_POE")
-                refresh_ap_poe(force=False)
+                with app.app_context():
+                    from blueprints.admin.switch_ports import refresh_ap_poe
+                    logger.info("Startup: checking AP PoE fingerprints against SWITCH_POE")
+                    refresh_ap_poe(force=False)
         except Exception as exc:
             logger.warning("Startup AP PoE refresh failed: %s", exc)
-        finally:
-            if lock_acquired:
-                try:
-                    with app.app_context():
-                        from extensions import db
-                        from sqlalchemy import text
-                        db.session.execute(text("SELECT pg_advisory_unlock(99004)"))
-                        db.session.commit()
-                        db.session.remove()
-                except Exception:
-                    pass
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -405,66 +396,38 @@ def startup_network_enforcement_baseline(app) -> None:
     def _run():
         time.sleep(10 + (os.getpid() % 4))
 
-        # --- Advisory lock so only one worker does the startup push ---
         try:
-            lock_acquired = False
-            with app.app_context():
-                from extensions import db
-                from sqlalchemy import text
-                try:
-                    lock_acquired = db.session.execute(
-                        text("SELECT pg_try_advisory_lock(99002)")
-                    ).scalar()
-                finally:
-                    db.session.remove()
+            with _pg_advisory_lock(app, 99002) as lock_acquired:
+                if not lock_acquired:
+                    logger.info("ACL baseline lock held by another worker, skipping")
+                    return
 
-            if not lock_acquired:
-                logger.info("ACL baseline lock held by another worker, skipping")
-                return
-        except Exception as exc:
-            logger.warning("ACL baseline startup: could not acquire lock: %s", exc)
-            return
+                logger.info("Startup ACL baseline push starting…")
 
-        try:
-            logger.info("Startup ACL baseline push starting…")
+                with app.app_context():
+                    from core.network import reset_acl_baseline, reapply_all_ip_blocks
 
-            with app.app_context():
-                from core.network import reset_acl_baseline, reapply_all_ip_blocks
+                    # 1. Push structural ACL/PBR baseline only if policy/script changed
+                    ok = reset_acl_baseline(force=False)
+                    if not ok:
+                        logger.warning("Startup ACL baseline push failed")
 
-                # 1. Push structural ACL/PBR baseline only if policy/script changed
-                ok = reset_acl_baseline(force=False)
-                if not ok:
-                    logger.warning("Startup ACL baseline push failed")
+                    # 2. Re-apply all per-device blocks (critical — baseline wipes them)
+                    try:
+                        pushed, failed = reapply_all_ip_blocks()
+                        if failed > 0:
+                            logger.warning(
+                                "Startup re-apply of per-device blocks: %d pushed, %d failed",
+                                pushed, failed
+                            )
+                        else:
+                            logger.info("Startup re-apply of per-device blocks completed (%d pushed)", pushed)
+                    except Exception as exc:
+                        logger.exception("Failed to re-apply per-device blocks on startup: %s", exc)
 
-                # 2. Re-apply all per-device blocks (critical — baseline wipes them)
-                try:
-                    pushed, failed = reapply_all_ip_blocks()
-                    if failed > 0:
-                        logger.warning(
-                            "Startup re-apply of per-device blocks: %d pushed, %d failed",
-                            pushed, failed
-                        )
-                    else:
-                        logger.info("Startup re-apply of per-device blocks completed (%d pushed)", pushed)
-                except Exception as exc:
-                    logger.exception("Failed to re-apply per-device blocks on startup: %s", exc)
-
-            logger.info("Startup ACL baseline + per-device blocks push finished")
-
+                logger.info("Startup ACL baseline + per-device blocks push finished")
         except Exception as exc:
             logger.warning("Startup ACL baseline push error: %s", exc)
-
-        finally:
-            # Release advisory lock
-            try:
-                with app.app_context():
-                    from extensions import db
-                    from sqlalchemy import text
-                    db.session.execute(text("SELECT pg_advisory_unlock(99002)"))
-                    db.session.commit()
-                    db.session.remove()
-            except Exception:
-                pass
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -473,22 +436,18 @@ def startup_write_prefix_map(app) -> None:
     """Write vlan-prefix-map.txt from the DB on startup."""
 
     def _run():
-        with app.app_context():
-            from extensions import db
-            from sqlalchemy import text
-            try:
-                lock_acquired = db.session.execute(
-                    text("SELECT pg_try_advisory_lock(99003)")
-                ).scalar()
+        try:
+            with _pg_advisory_lock(app, 99003) as lock_acquired:
                 if not lock_acquired:
-                    db.session.remove()
                     return
-                from core.vlan_utils import get_vlan_prefix_by_id
-                prefix_by_id = get_vlan_prefix_by_id()
+                with app.app_context():
+                    from extensions import db
+                    from core.vlan_utils import get_vlan_prefix_by_id
+                    try:
+                        prefix_by_id = get_vlan_prefix_by_id()
+                    finally:
+                        db.session.remove()
                 if not prefix_by_id:
-                    db.session.execute(text("SELECT pg_advisory_unlock(99003)"))
-                    db.session.commit()
-                    db.session.remove()
                     return
                 config_path = os.getenv('KEA_CONFIG_PATH', '/kea/config/dhcp4.json')
                 prefix_map_path = os.path.join(
@@ -500,15 +459,8 @@ def startup_write_prefix_map(app) -> None:
                 with open(prefix_map_path, 'w', encoding='utf-8') as f:
                     f.write(prefix_map_str + '\n')
                 logger.info("Wrote vlan-prefix-map.txt: %s", prefix_map_str)
-            except Exception as exc:
-                logger.warning("Could not write vlan-prefix-map.txt: %s", exc)
-            finally:
-                try:
-                    db.session.execute(text("SELECT pg_advisory_unlock(99003)"))
-                    db.session.commit()
-                    db.session.remove()
-                except Exception:
-                    pass
+        except Exception as exc:
+            logger.warning("Could not write vlan-prefix-map.txt: %s", exc)
 
     threading.Thread(target=_run, daemon=True).start()
 

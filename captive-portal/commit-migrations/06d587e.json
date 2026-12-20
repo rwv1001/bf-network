@@ -1,0 +1,21 @@
+{
+  "description": "Fixes startup PostgreSQL advisory lock connection ownership in sweepers.py, adds a watchdog startup grace period, and suppresses the noisy missing /.env warning when env vars are injected via Docker.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "post_update": {
+    "description": "Rebuild watchdog (startup grace period and .env warning fix) and restart web (advisory lock fix)",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog",
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Rebuild watchdog and restart web after rollback",
+    "commands": [
+      "docker compose up -d --build --no-deps watchdog",
+      "docker compose restart web"
+    ]
+  }
+}

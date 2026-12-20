@@ -57,7 +57,15 @@ def _load_env(path: Path) -> dict:
     """Parse a simple KEY=value .env file.  Ignores comments and blanks."""
     env = {}
     if not path.exists():
-        log.warning('No .env file found at %s', path)
+        # In Docker, env_file: .env injects variables directly into os.environ
+        # so /.env is intentionally absent. Only warn if BF_ENV_FILE was set
+        # explicitly or no config env vars are present at all.
+        if os.environ.get('BF_ENV_FILE') or not any(
+            os.environ.get(k) for k in ('ADMIN_EMAIL', 'GRAPH_TENANT_ID', 'PORTAL_URL')
+        ):
+            log.warning('No .env file found at %s', path)
+        else:
+            log.debug('No .env file at %s (using environment variables)', path)
         return env
     with path.open() as fh:
         for line in fh:
@@ -101,6 +109,7 @@ def load_config() -> dict:
 
         # Polling
         'interval':           int(_cfg(env, 'WATCHDOG_INTERVAL_SEC', '60')),
+        'startup_grace_sec':  int(_cfg(env, 'WATCHDOG_STARTUP_GRACE_SEC', '60')),
 
         # Thresholds
         'disk_threshold_pct': int(_cfg(env, 'WATCHDOG_DISK_THRESHOLD_PCT', '85')),
@@ -1476,6 +1485,11 @@ def main() -> None:
         log.warning('ADMIN_EMAIL not set — email alerts disabled')
 
     state = _load_state(state_path)
+
+    grace_sec = max(0, int(cfg.get('startup_grace_sec', 0)))
+    if grace_sec > 0:
+        log.info('Waiting %ds startup grace period before first check…', grace_sec)
+        time.sleep(grace_sec)
 
     while True:
         try:
