@@ -534,11 +534,23 @@ function showPushBanner(msg, type) {
                 <div style="font-size:13px; font-weight:600; color:#334155; margin-bottom:8px;">Select Active SIM:</div>
                 <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
                     {% for sl in slots %}
-                    <label style="display:inline-flex; align-items:center; gap:6px; padding:6px 11px; border-radius:6px; cursor:pointer; font-size:13px; border:1px solid {{ '#667eea' if r.active_sim == sl.slot else '#cbd5e1' }}; background:{{ '#eef2ff' if r.active_sim == sl.slot else '#f8fafc' }};">
+                    <label style="display:inline-flex; align-items:center; gap:6px; padding:6px 11px; border-radius:6px; cursor:pointer; font-size:13px; border:1px solid {{ '#667eea' if r.active_sim == sl.slot else ('#fca5a5' if sl.is_expired else '#cbd5e1') }}; background:{{ '#eef2ff' if r.active_sim == sl.slot else ('#fef2f2' if sl.is_expired else '#f8fafc') }}; opacity:{{ '0.65' if sl.sim_status == 'empty' else '1' }};">
                         <input type="radio" name="target_sim" value="{{ sl.slot }}" {% if r.active_sim == sl.slot %}checked{% endif %}>
                         <span><strong>SIM {{ sl.slot }}</strong>: {{ sl.label }}</span>
                         <span style="font-size:11px; color:#64748b;">(Board {{ sl.board }}, UIM{{ sl.board_slot }})</span>
-                        {% if not sl.enabled %}<span style="font-size:11px; color:#94a3b8;">[auto-skip]</span>{% endif %}
+                        {% if sl.sim_status == 'empty' %}
+                            <span style="font-size:11px; color:#94a3b8; font-weight:600;">[Empty]</span>
+                        {% elif sl.is_expired %}
+                            <span style="font-size:11px; color:#b91c1c; font-weight:600;">[Expired {{ sl.expiry_date }}]</span>
+                        {% elif sl.days_left is not none and sl.days_left <= 14 %}
+                            <span style="font-size:11px; color:#b45309; font-weight:600;">[Exp in {{ sl.days_left }}d]</span>
+                        {% endif %}
+                        {% if sl.data_limit_gb %}
+                            <span style="font-size:11px; color:{{ '#b91c1c' if sl.effective_used_gb >= sl.data_limit_gb else '#475569' }};">
+                                [{{ '%.1f'|format(sl.effective_used_gb) }}/{{ '%g'|format(sl.data_limit_gb) }} GB]
+                            </span>
+                        {% endif %}
+                        {% if not sl.enabled and sl.sim_status != 'empty' %}<span style="font-size:11px; color:#94a3b8;">[auto-skip]</span>{% endif %}
                     </label>
                     {% endfor %}
                     <button type="submit" class="btn btn-primary btn-sm">Switch to Selected SIM</button>
@@ -632,32 +644,94 @@ function showPushBanner(msg, type) {
                     <table style="width:100%; border-collapse:collapse; font-size:13px; background:#fff; border:1px solid #e2e8f0;">
                         <thead>
                             <tr style="background:#f1f5f9;">
-                                <th style="padding:7px 10px; text-align:left;">Slot</th>
-                                <th style="padding:7px 10px; text-align:left;">Board / UIM</th>
-                                <th style="padding:7px 10px; text-align:left;">SIM Label</th>
-                                <th style="padding:7px 10px; text-align:left;">APN (optional)</th>
-                                <th style="padding:7px 10px; text-align:center;">Include in Auto-Switch</th>
+                                <th style="padding:7px 8px; text-align:left;">Slot</th>
+                                <th style="padding:7px 8px; text-align:left;">SIM Label</th>
+                                <th style="padding:7px 8px; text-align:left;">Physical Location (for replacement)</th>
+                                <th style="padding:7px 8px; text-align:left;">APN</th>
+                                <th style="padding:7px 8px; text-align:left;">SIM Status &amp; Expiry</th>
+                                <th style="padding:7px 8px; text-align:left;">Data Limit (GB)</th>
+                                <th style="padding:7px 8px; text-align:center;">Auto-Switch</th>
                             </tr>
                         </thead>
                         <tbody>
                             {% for sl in slots %}
-                            <tr style="border-top:1px solid #e2e8f0;">
-                                <td style="padding:6px 10px;"><strong>SIM {{ sl.slot }}</strong></td>
-                                <td style="padding:6px 10px; color:#64748b;">Board {{ sl.board }} &middot; UIM{{ sl.board_slot }}</td>
-                                <td style="padding:6px 10px;">
-                                    <input type="text" name="slot_{{ sl.slot }}_label" value="{{ sl.label }}" style="width:100%; min-width:140px;">
+                            <tr style="border-top:1px solid #e2e8f0; {{ 'background:#fef2f2;' if sl.is_expired else ('background:#f8fafc;color:#94a3b8;' if sl.sim_status == 'empty' else '') }}">
+                                <td style="padding:6px 8px; white-space:nowrap;">
+                                    <strong>SIM {{ sl.slot }}</strong><br>
+                                    <span style="font-size:11px; color:#64748b;">Board {{ sl.board }} &middot; UIM{{ sl.board_slot }}</span>
                                 </td>
-                                <td style="padding:6px 10px;">
-                                    <input type="text" name="slot_{{ sl.slot }}_apn" value="{{ sl.apn }}" placeholder="auto" style="width:100%; min-width:130px;">
+                                <td style="padding:6px 8px;">
+                                    <input type="text" name="slot_{{ sl.slot }}_label" value="{{ sl.label }}" style="width:100%; min-width:110px;">
                                 </td>
-                                <td style="padding:6px 10px; text-align:center;">
+                                <td style="padding:6px 8px;">
+                                    <input type="text" name="slot_{{ sl.slot }}_location" value="{{ sl.location }}"
+                                           placeholder="Waveshare #{{ sl.board }} – SIM{{ sl.board_slot }} slot"
+                                           style="width:100%; min-width:210px;">
+                                </td>
+                                <td style="padding:6px 8px;">
+                                    <input type="text" name="slot_{{ sl.slot }}_apn" value="{{ sl.apn }}" placeholder="auto" style="width:100%; min-width:95px;">
+                                </td>
+                                <td style="padding:6px 8px; min-width:210px;">
+                                    <div style="display:flex; flex-direction:column; gap:4px;">
+                                        <select name="slot_{{ sl.slot }}_status"
+                                                id="slot-status-{{ r.id }}-{{ sl.slot }}"
+                                                onchange="onSimStatusChange({{ r.id }}, {{ sl.slot }})"
+                                                style="width:100%;">
+                                            <option value="empty" {% if sl.sim_status == 'empty' %}selected{% endif %}>No SIM (Empty slot)</option>
+                                            <option value="no_expiry" {% if sl.sim_status == 'no_expiry' %}selected{% endif %}>SIM installed (No expiry)</option>
+                                            <option value="expires" {% if sl.sim_status == 'expires' %}selected{% endif %}>SIM installed (Expires on…)</option>
+                                        </select>
+                                        <input type="date"
+                                               name="slot_{{ sl.slot }}_expiry_date"
+                                               id="slot-exp-{{ r.id }}-{{ sl.slot }}"
+                                               value="{{ sl.expiry_date or '' }}"
+                                               style="width:100%; display:{{ 'block' if sl.sim_status == 'expires' else 'none' }};"
+                                               {% if sl.sim_status == 'expires' %}required{% else %}disabled{% endif %}>
+                                        {% if sl.is_expired %}
+                                        <span style="font-size:11px; color:#b91c1c; font-weight:600;">Expired — skipped by auto-switch</span>
+                                        {% elif sl.days_left is not none and sl.days_left <= 14 %}
+                                        <span style="font-size:11px; color:#b45309; font-weight:600;">
+                                            {% if sl.days_left == 0 %}Expires today{% else %}Expires in {{ sl.days_left }} day{{ 's' if sl.days_left != 1 else '' }}{% endif %}
+                                        </span>
+                                        {% endif %}
+                                    </div>
+                                </td>
+                                <td style="padding:6px 8px; min-width:130px;">
+                                    <input type="number" step="0.1" min="0"
+                                           name="slot_{{ sl.slot }}_data_limit_gb"
+                                           id="slot-limit-{{ r.id }}-{{ sl.slot }}"
+                                           value="{{ '%g'|format(sl.data_limit_gb) if sl.data_limit_gb else '' }}"
+                                           placeholder="No limit"
+                                           style="width:100%;"
+                                           {% if sl.sim_status == 'empty' %}disabled{% endif %}>
+                                    {% if sl.sim_status != 'empty' and (sl.data_limit_gb or sl.effective_used_gb > 0) %}
+                                    <div style="font-size:11px; color:#475569; margin-top:3px; display:flex; align-items:center; justify-content:space-between; gap:4px;">
+                                        <span>Used: <strong>{{ '%.2f'|format(sl.effective_used_gb) }} GB</strong></span>
+                                        <button type="button" class="btn btn-secondary btn-sm"
+                                                style="padding:1px 6px; font-size:11px;"
+                                                title="Reset this SIM's usage counter (e.g. after replacing the SIM)"
+                                                onclick="resetSimSlotUsage({{ r.id }}, {{ sl.slot }}, {{ sl.label|tojson }})">Reset</button>
+                                    </div>
+                                    {% endif %}
+                                </td>
+                                <td style="padding:6px 8px; text-align:center;">
                                     <input type="hidden" name="slot_{{ sl.slot }}_present" value="1">
-                                    <input type="checkbox" name="slot_{{ sl.slot }}_enabled" value="1" {% if sl.enabled %}checked{% endif %}>
+                                    <input type="checkbox"
+                                           name="slot_{{ sl.slot }}_enabled"
+                                           id="slot-enabled-{{ r.id }}-{{ sl.slot }}"
+                                           value="1"
+                                           {% if sl.enabled %}checked{% endif %}
+                                           {% if sl.sim_status == 'empty' %}disabled{% endif %}>
                                 </td>
                             </tr>
                             {% endfor %}
                         </tbody>
                     </table>
+                    <div style="font-size:12px; color:#64748b; margin-top:6px;">
+                        Admins with <strong>Watchdog Messages</strong> enabled are emailed automatically as a SIM approaches
+                        its expiry date (14, 7, 1, 0 days &amp; expired) or per-SIM data limit (80%, 95%, 100%), including
+                        the physical location above. Empty and expired SIMs are automatically skipped by auto-switch.
+                    </div>
                 </div>
 
                 <button type="submit" class="btn btn-primary btn-sm">Save SIM Policy &amp; Slots</button>
@@ -665,6 +739,12 @@ function showPushBanner(msg, type) {
         </div>
         {% endfor %}
     </div>
+    <form id="resetSimSlotForm" method="POST" style="display:none;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="action" value="reset_sim_slot">
+        <input type="hidden" name="router_id" id="resetSimRouterId">
+        <input type="hidden" name="slot" id="resetSimSlotNum">
+    </form>
     {% endif %}
 </div>
 
@@ -728,6 +808,38 @@ function toggleEdit(id) {
     const opening = (row.style.display !== 'table-row');
     row.style.display = opening ? 'table-row' : 'none';
     if (opening) updateHint('edit-' + id);
+}
+
+function onSimStatusChange(routerId, slotNum) {
+    const sel = document.getElementById('slot-status-' + routerId + '-' + slotNum);
+    const exp = document.getElementById('slot-exp-' + routerId + '-' + slotNum);
+    const lim = document.getElementById('slot-limit-' + routerId + '-' + slotNum);
+    const ena = document.getElementById('slot-enabled-' + routerId + '-' + slotNum);
+    if (!sel) return;
+    const st = sel.value;
+    if (exp) {
+        const showExp = (st === 'expires');
+        exp.style.display = showExp ? 'block' : 'none';
+        exp.disabled = !showExp;
+        exp.required = showExp;
+    }
+    if (lim) {
+        lim.disabled = (st === 'empty');
+        if (st === 'empty') lim.value = '';
+    }
+    if (ena) {
+        ena.disabled = (st === 'empty');
+        if (st === 'empty') ena.checked = false;
+    }
+}
+
+function resetSimSlotUsage(routerId, slotNum, label) {
+    if (!confirm('Reset the data usage counter for SIM ' + slotNum + ' (' + label + ') to 0 GB?\n\nDo this after physically replacing the SIM card.')) {
+        return;
+    }
+    document.getElementById('resetSimRouterId').value = routerId;
+    document.getElementById('resetSimSlotNum').value = slotNum;
+    document.getElementById('resetSimSlotForm').submit();
 }
 
 document.addEventListener('DOMContentLoaded', function () {

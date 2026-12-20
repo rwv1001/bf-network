@@ -1157,26 +1157,33 @@ def start_data_usage_sweeper(app) -> None:
 # ---------------------------------------------------------------------------
 
 def _sweep_multi_sim_routers(app) -> None:
-    """Background thread: evaluate periodic and quota-based SIM switch policies."""
+    """Background thread: evaluate SIM expiry/data alerts and automatic SIM-switch policies."""
     interval = int(os.getenv('MULTI_SIM_SWEEP_INTERVAL', '300'))
     time.sleep(60 + (os.getpid() % 10))
 
     while True:
         try:
             with app.app_context():
-                from datetime import datetime as _dt
+                import json as _json
+                from datetime import datetime as _dt, timezone as _tz
+                from zoneinfo import ZoneInfo
                 from sqlalchemy import text
                 from extensions import db
-                from models import ISPRouter
+                from models import ISPRouter, Setting
                 from core.router_5g import (
                     BYTES_PER_GB,
+                    accumulate_active_sim_usage,
                     compute_quota_window_start,
+                    compute_slot_active_period_start,
+                    evaluate_sim_alerts,
                     get_sim_slots,
+                    is_sim_expired,
                     next_sim_slot,
                     should_auto_switch_sim,
                     switch_5g_router_sim,
                 )
                 from blueprints.admin.traffic import query_isp_router_usage_bytes
+                from email_service import notify_watchdog_admins_sim_alert
 
                 try:
                     lock_ok = db.session.execute(
@@ -1186,12 +1193,77 @@ def _sweep_multi_sim_routers(app) -> None:
                         continue
 
                     routers = ISPRouter.query.filter(
-                        ISPRouter.is_multi_sim == True,
-                        ISPRouter.sim_switch_mode.in_(['periodic', 'quota', 'both']),
+                        ISPRouter.is_multi_sim == True,  # noqa: E712
                     ).all()
                     now_utc = _dt.utcnow()
+                    tz_name = os.getenv('TIMEZONE', 'Europe/London').strip() or 'Europe/London'
+                    try:
+                        tz = ZoneInfo(tz_name)
+                    except Exception:
+                        tz = ZoneInfo('Europe/London')
+                    today = _dt.now(_tz.utc).astimezone(tz).date()
+
+                    state_row = Setting.query.get('multi_sim_alert_state')
+                    alert_state = {}
+                    if state_row and state_row.value:
+                        try:
+                            parsed = _json.loads(state_row.value)
+                            if isinstance(parsed, dict):
+                                alert_state = parsed
+                        except (ValueError, TypeError):
+                            alert_state = {}
+                    state_changed = False
 
                     for r in routers:
+                        slots = get_sim_slots(r)
+                        active_slot = next((s for s in slots if s['slot'] == r.active_sim), None)
+                        metric = r.sim_quota_metric or 'total'
+
+                        # Current unsaved usage segment for the active SIM (for per-SIM data limits)
+                        seg_start = compute_slot_active_period_start(
+                            now_utc,
+                            last_switched_at=r.sim_last_switched_at,
+                            usage_reset_at=active_slot.get('usage_reset_at') if active_slot else None,
+                            created_at=getattr(r, 'created_at', None),
+                        )
+                        seg_u = query_isp_router_usage_bytes(r.id, seg_start)
+                        seg_bytes = (
+                            seg_u['download_bytes'] if metric == 'download'
+                            else seg_u['upload_bytes'] if metric == 'upload'
+                            else seg_u['total_bytes']
+                        )
+                        seg_gb = seg_bytes / BYTES_PER_GB
+
+                        # 1. Evaluate per-SIM expiry & per-SIM data limit alerts (all multi-SIM routers)
+                        alerts, new_state = evaluate_sim_alerts(
+                            router_id=r.id,
+                            router_name=r.name,
+                            slots=slots,
+                            active_sim=r.active_sim,
+                            current_period_gb=seg_gb,
+                            today=today,
+                            alert_state=alert_state,
+                        )
+                        if new_state != alert_state:
+                            alert_state = new_state
+                            state_changed = True
+                        for alert in alerts:
+                            try:
+                                sent = notify_watchdog_admins_sim_alert(alert)
+                                logger.info(
+                                    "Sent SIM %s alert for %s SIM %d to %d watchdog admin(s)",
+                                    alert['kind'], r.name, alert['slot'], sent,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to send SIM %s alert for %s SIM %d: %s",
+                                    alert['kind'], r.name, alert['slot'], exc,
+                                )
+
+                        # 2. Automatic SIM switching (only when switch mode is enabled)
+                        if r.sim_switch_mode not in ('periodic', 'quota', 'both'):
+                            continue
+
                         used_gb = 0.0
                         if r.sim_switch_mode in ('quota', 'both') and r.sim_quota_gb:
                             since_dt = compute_quota_window_start(
@@ -1201,7 +1273,6 @@ def _sweep_multi_sim_routers(app) -> None:
                                 last_switched_at=r.sim_last_switched_at,
                             )
                             u = query_isp_router_usage_bytes(r.id, since_dt)
-                            metric = r.sim_quota_metric or 'total'
                             metric_bytes = (
                                 u['download_bytes'] if metric == 'download'
                                 else u['upload_bytes'] if metric == 'upload'
@@ -1209,6 +1280,7 @@ def _sweep_multi_sim_routers(app) -> None:
                             )
                             used_gb = metric_bytes / BYTES_PER_GB
 
+                        active_expired = bool(active_slot and is_sim_expired(active_slot, today=today))
                         do_switch, reason = should_auto_switch_sim(
                             is_multi_sim=True,
                             switch_mode=r.sim_switch_mode,
@@ -1218,17 +1290,27 @@ def _sweep_multi_sim_routers(app) -> None:
                             switch_time=r.sim_switch_time,
                             quota_gb=r.sim_quota_gb,
                             used_gb=used_gb,
+                            active_slot_expired=active_expired,
                         )
                         if not do_switch:
                             continue
 
-                        target = next_sim_slot(r.active_sim, r.sim_count, get_sim_slots(r))
+                        target = next_sim_slot(r.active_sim, r.sim_count, slots, today=today)
+                        if target is None or target == r.active_sim:
+                            logger.warning(
+                                "Multi-SIM auto-switch skipped for %s (%s): no other non-empty, unexpired SIM available",
+                                r.name, reason,
+                            )
+                            continue
+
                         logger.info(
                             "Multi-SIM auto-switch triggered for %s (%s): SIM %d -> SIM %d (%s)",
                             r.name, r.gateway_ip, r.active_sim, target, reason,
                         )
                         res = switch_5g_router_sim(r, target)
                         if res.get('ok'):
+                            updated_slots = accumulate_active_sim_usage(slots, r.active_sim, seg_gb)
+                            r.sim_slots_json = _json.dumps(updated_slots)
                             r.active_sim = int(res.get('active_sim') or target)
                             if res.get('model') and res['model'] != 'unknown':
                                 r.modem_model = res['model']
@@ -1243,6 +1325,13 @@ def _sweep_multi_sim_routers(app) -> None:
                                 "Multi-SIM auto-switch failed for %s: %s",
                                 r.name, res.get('error'),
                             )
+
+                    if state_changed:
+                        if state_row is None:
+                            state_row = Setting(key='multi_sim_alert_state', value=_json.dumps(alert_state))
+                            db.session.add(state_row)
+                        else:
+                            state_row.value = _json.dumps(alert_state)
                     db.session.commit()
                 finally:
                     db.session.remove()

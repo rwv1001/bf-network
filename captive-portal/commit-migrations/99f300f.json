@@ -1,0 +1,19 @@
+{
+  "description": "Adds per-SIM expiry dates, per-SIM data limits, Waveshare physical location descriptions, Watchdog admin email alerts, and expired/empty SIM auto-switch skipping.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "post_update": {
+    "description": "Restart web container to load updated multi-SIM Python modules and template",
+    "commands": [
+      "docker compose restart web"
+    ]
+  },
+  "post_rollback": {
+    "description": "Restart web container after rollback",
+    "commands": [
+      "docker compose restart web"
+    ]
+  }
+}

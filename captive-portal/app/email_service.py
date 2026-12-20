@@ -1498,3 +1498,165 @@ def notify_traffic_admins_data_usage_threshold(alert):
         if send_email(recipient['email'], subject, html_body, text_body):
             sent += 1
     return sent
+
+
+def _get_watchdog_admin_recipients():
+    """Return list of {'email', 'username'} for admins with receive_watchdog_emails=True."""
+    from models import Admin
+
+    admins = Admin.query.filter(
+        Admin.receive_watchdog_emails == True,  # noqa: E712
+        Admin.email != None,  # noqa: E711
+        Admin.email != '',
+    ).all()
+
+    if not admins:
+        fallback = (ADMIN_EMAIL or os.getenv('ADMIN_EMAIL', '')).strip()
+        if not fallback:
+            logger.warning("No watchdog admins with email configured; skipping SIM alert email")
+            return []
+        return [{'email': fallback, 'username': 'Admin'}]
+
+    seen = set()
+    recipients = []
+    for admin in admins:
+        addr = (admin.email or '').strip()
+        if addr and addr.lower() not in seen:
+            seen.add(addr.lower())
+            recipients.append({'email': addr, 'username': admin.username})
+    return recipients
+
+
+def notify_watchdog_admins_sim_alert(alert):
+    """Email admins with Watchdog Messages enabled about a SIM expiry or data limit warning."""
+    import html as _html
+
+    recipients = _get_watchdog_admin_recipients()
+    if not recipients:
+        return 0
+
+    portal_name = os.getenv('PORTAL_NAME', 'Blackfriars Network Portal')
+    portal_url = (os.getenv('PORTAL_URL') or '').rstrip('/')
+    isp_link = f"{portal_url}/admin/isp-routers" if portal_url else "/admin/isp-routers"
+
+    router_name = alert['router_name']
+    slot_num = alert['slot']
+    label = alert['label']
+    location = alert['location']
+    is_active = bool(alert.get('is_active'))
+    active_text = 'Active SIM' if is_active else 'Standby SIM'
+    severity = alert.get('severity', 'warning')
+    header_bg = '#b91c1c' if severity == 'critical' else '#b45309'
+
+    if alert['kind'] == 'expiry':
+        exp_date = alert['expiry_date']
+        days_left = int(alert['days_left'])
+        if days_left < 0:
+            headline = f"SIM Expired: {router_name} — SIM {slot_num} ({label})"
+            summary_html = (
+                f"<strong>SIM {slot_num} ({_html.escape(label)})</strong> on router "
+                f"<strong>{_html.escape(router_name)}</strong> expired on <strong>{_html.escape(exp_date)}</strong> "
+                f"({abs(days_left)} day{'s' if abs(days_left) != 1 else ''} ago). "
+                f"Auto-switch will skip this SIM until it is replaced and its expiry date is updated."
+            )
+            summary_text = (
+                f"SIM {slot_num} ({label}) on router {router_name} expired on {exp_date} "
+                f"({abs(days_left)} day(s) ago). Auto-switch will skip this SIM until it is replaced."
+            )
+        elif days_left == 0:
+            headline = f"SIM Expires Today: {router_name} — SIM {slot_num} ({label})"
+            summary_html = (
+                f"<strong>SIM {slot_num} ({_html.escape(label)})</strong> on router "
+                f"<strong>{_html.escape(router_name)}</strong> expires <strong>today ({_html.escape(exp_date)})</strong>."
+            )
+            summary_text = (
+                f"SIM {slot_num} ({label}) on router {router_name} expires today ({exp_date})."
+            )
+        else:
+            headline = f"SIM Expiring in {days_left} Day{'s' if days_left != 1 else ''}: {router_name} — SIM {slot_num} ({label})"
+            summary_html = (
+                f"<strong>SIM {slot_num} ({_html.escape(label)})</strong> on router "
+                f"<strong>{_html.escape(router_name)}</strong> will expire on "
+                f"<strong>{_html.escape(exp_date)}</strong> ({days_left} day{'s' if days_left != 1 else ''} remaining)."
+            )
+            summary_text = (
+                f"SIM {slot_num} ({label}) on router {router_name} will expire on "
+                f"{exp_date} ({days_left} day(s) remaining)."
+            )
+        detail_html = f"<li><strong>Expiry Date:</strong> {_html.escape(exp_date)}</li>"
+        detail_text = f"  Expiry Date:       {exp_date}\n"
+    else:
+        used_gb = float(alert['used_gb'])
+        limit_gb = float(alert['limit_gb'])
+        pct = float(alert['pct'])
+        thr = int(alert['threshold'])
+        if thr >= 100:
+            headline = f"SIM Data Limit Reached ({pct:.0f}%): {router_name} — SIM {slot_num} ({label})"
+        else:
+            headline = f"SIM Data Limit Approaching ({pct:.0f}%): {router_name} — SIM {slot_num} ({label})"
+        summary_html = (
+            f"<strong>SIM {slot_num} ({_html.escape(label)})</strong> on router "
+            f"<strong>{_html.escape(router_name)}</strong> has used <strong>{used_gb:.2f} GB</strong> "
+            f"of its <strong>{limit_gb:g} GB</strong> data limit (<strong>{pct:.1f}%</strong>)."
+        )
+        summary_text = (
+            f"SIM {slot_num} ({label}) on router {router_name} has used {used_gb:.2f} GB "
+            f"of its {limit_gb:g} GB data limit ({pct:.1f}%)."
+        )
+        detail_html = (
+            f"<li><strong>Data Used:</strong> {used_gb:.2f} GB / {limit_gb:g} GB ({pct:.1f}%)</li>"
+        )
+        detail_text = f"  Data Used:         {used_gb:.2f} GB / {limit_gb:g} GB ({pct:.1f}%)\n"
+
+    sent = 0
+    for recipient in recipients:
+        username = recipient['username']
+        html_body = f"""
+        <html><body style="font-family: Arial, sans-serif; color: #333; max-width: 640px; margin: 0 auto;">
+            <div style="background: {header_bg}; color: white; padding: 22px 26px; border-radius: 8px 8px 0 0;">
+                <h1 style="margin: 0; font-size: 19px;">{_html.escape(headline)}</h1>
+            </div>
+            <div style="background: #f9f9f9; padding: 26px; border: 1px solid #dde2e8; border-top: none; border-radius: 0 0 8px 8px;">
+                <p>Hi <strong>{_html.escape(username)}</strong>,</p>
+                <p>{summary_html}</p>
+                <div style="background: #fff8e1; border-left: 4px solid #d97706; padding: 12px 16px; margin: 18px 0; border-radius: 4px;">
+                    <div style="font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #92400e; font-weight: bold; margin-bottom: 4px;">
+                        Physical SIM Location (for replacement)
+                    </div>
+                    <div style="font-size: 15px; font-weight: bold; color: #1f2937;">
+                        {_html.escape(location)}
+                    </div>
+                </div>
+                <ul>
+                    <li><strong>ISP Router:</strong> {_html.escape(router_name)}</li>
+                    <li><strong>SIM Slot:</strong> SIM {slot_num} — {_html.escape(label)} ({active_text})</li>
+                    {detail_html}
+                </ul>
+                <p style="margin-top: 20px;">
+                    <a href="{_html.escape(isp_link)}" style="display:inline-block;background:#667eea;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">
+                        Manage ISP Routers &amp; SIMs
+                    </a>
+                </p>
+                <p style="font-size: 12px; color: #888; margin-top: 24px;">
+                    Sent to admins with Watchdog Messages enabled &middot; {_html.escape(portal_name)}
+                </p>
+            </div>
+        </body></html>
+        """
+
+        text_body = (
+            f"Hi {username},\n\n"
+            f"{summary_text}\n\n"
+            f"Physical SIM Location (for replacement):\n"
+            f"  {location}\n\n"
+            f"Details:\n"
+            f"  ISP Router:        {router_name}\n"
+            f"  SIM Slot:          SIM {slot_num} - {label} ({active_text})\n"
+            f"{detail_text}\n"
+            f"Manage ISP Routers: {isp_link}\n\n"
+            f"---\nSent to admins with Watchdog Messages enabled - {portal_name}\n"
+        )
+
+        if send_email(recipient['email'], headline, html_body, text_body):
+            sent += 1
+    return sent

@@ -131,6 +131,124 @@ class MultiSimLogicTests(TestCase):
         self.assertEqual(self.m.next_sim_slot(3, 4, slots), 4)
         self.assertEqual(self.m.next_sim_slot(4, 4, slots), 1)
 
+    def test_slot_states_default_location_and_skipping_empty_and_expired(self):
+        import json
+        from datetime import date
+        from types import SimpleNamespace
+
+        today = date(2026, 12, 20)
+        router = SimpleNamespace(
+            sim_count=4,
+            sim1_label='', sim1_apn='',
+            sim2_label='', sim2_apn='',
+            sim_slots_json=json.dumps([
+                {'slot': 1, 'label': 'EE Active', 'sim_status': 'no_expiry', 'enabled': True},
+                {'slot': 2, 'label': 'Unused', 'sim_status': 'empty', 'enabled': True},
+                {'slot': 3, 'label': 'Old Prepaid', 'sim_status': 'expires', 'expiry_date': '2026-12-19', 'enabled': True},
+                {'slot': 4, 'label': 'Three Valid', 'sim_status': 'expires', 'expiry_date': '2026-12-25', 'enabled': True},
+            ]),
+        )
+        slots = self.m.get_sim_slots(router)
+        # Empty slot is forced disabled; default Waveshare locations include board & silkscreen SIM1/SIM2
+        self.assertFalse(slots[1]['enabled'])
+        self.assertEqual(slots[1]['sim_status'], 'empty')
+        self.assertIn('Waveshare #2', slots[2]['location'])
+        self.assertIn('SIM1', slots[2]['location'])
+        self.assertIn('Waveshare #2', slots[3]['location'])
+        self.assertIn('SIM2', slots[3]['location'])
+
+        # From slot 1: skips slot 2 (empty) and slot 3 (expired) -> lands on slot 4
+        self.assertEqual(self.m.next_sim_slot(1, 4, slots, today=today), 4)
+        # From slot 4: wraps to slot 1 (no_expiry)
+        self.assertEqual(self.m.next_sim_slot(4, 4, slots, today=today), 1)
+
+        # If all slots are empty or expired -> returns None
+        all_bad = [
+            {'slot': 1, 'sim_status': 'empty', 'enabled': False},
+            {'slot': 2, 'sim_status': 'expires', 'expiry_date': '2026-12-01', 'enabled': True},
+        ]
+        self.assertIsNone(self.m.next_sim_slot(1, 2, all_bad, today=today))
+
+        # Active expired SIM triggers auto-switch
+        ok, reason = self.m.should_auto_switch_sim(
+            is_multi_sim=True,
+            switch_mode='periodic',
+            now_utc=datetime(2026, 12, 20, 12, 0),
+            last_switched_at=None,
+            active_slot_expired=True,
+        )
+        self.assertTrue(ok)
+        self.assertIn('expired', reason)
+
+    def test_evaluate_sim_alerts_expiry_and_data_limit_with_dedup_and_reset(self):
+        from datetime import date
+
+        today = date(2026, 12, 20)
+        slots = [
+            {
+                'slot': 1, 'board': 1, 'board_slot': 1, 'label': 'EE Prepaid',
+                'location': 'Waveshare #1 – SIM1 slot (silkscreen SIM1 / UIM1)',
+                'sim_status': 'expires', 'expiry_date': '2026-12-25',  # 5 days -> 7d stage
+                'data_limit_gb': 100.0, 'data_used_gb': 30.0, 'usage_reset_at': None, 'enabled': True,
+            },
+            {
+                'slot': 2, 'board': 1, 'board_slot': 2, 'label': 'Empty Slot',
+                'location': 'Waveshare #1 – SIM2 slot (silkscreen SIM2 / UIM2)',
+                'sim_status': 'empty', 'expiry_date': None,
+                'data_limit_gb': None, 'data_used_gb': 0.0, 'usage_reset_at': None, 'enabled': False,
+            },
+            {
+                'slot': 3, 'board': 2, 'board_slot': 1, 'label': 'Rolling Contract',
+                'location': 'Waveshare #2 – SIM1 slot (silkscreen SIM1 / UIM1)',
+                'sim_status': 'no_expiry', 'expiry_date': None,
+                'data_limit_gb': None, 'data_used_gb': 0.0, 'usage_reset_at': None, 'enabled': True,
+            },
+            {
+                'slot': 4, 'board': 2, 'board_slot': 2, 'label': 'Expired Standby',
+                'location': 'Waveshare #2 – SIM2 slot (silkscreen SIM2 / UIM2)',
+                'sim_status': 'expires', 'expiry_date': '2026-12-19',  # expired
+                'data_limit_gb': None, 'data_used_gb': 0.0, 'usage_reset_at': None, 'enabled': True,
+            },
+        ]
+
+        # Slot 1 is active with 55 GB in current segment -> 30 + 55 = 85 GB (85% -> 80% alert)
+        alerts, state = self.m.evaluate_sim_alerts(
+            router_id=7, router_name='5G-Primary', slots=slots,
+            active_sim=1, current_period_gb=55.0, today=today, alert_state={},
+        )
+        kinds_slots = {(a['kind'], a['slot']) for a in alerts}
+        self.assertEqual(kinds_slots, {('expiry', 1), ('data_limit', 1), ('expiry', 4)})
+
+        exp1 = next(a for a in alerts if a['kind'] == 'expiry' and a['slot'] == 1)
+        self.assertEqual(exp1['stage'], '7d')
+        self.assertEqual(exp1['location'], 'Waveshare #1 – SIM1 slot (silkscreen SIM1 / UIM1)')
+
+        data1 = next(a for a in alerts if a['kind'] == 'data_limit' and a['slot'] == 1)
+        self.assertEqual(data1['threshold'], 80)
+        self.assertAlmostEqual(data1['used_gb'], 85.0)
+
+        # Re-evaluating with same state produces no duplicate alerts
+        alerts2, _ = self.m.evaluate_sim_alerts(
+            router_id=7, router_name='5G-Primary', slots=slots,
+            active_sim=1, current_period_gb=55.0, today=today, alert_state=state,
+        )
+        self.assertEqual(alerts2, [])
+
+        # Accumulating usage across switch preserves slot 1's 85 GB
+        acc = self.m.accumulate_active_sim_usage(slots, active_sim=1, delta_gb=55.0)
+        self.assertAlmostEqual(acc[0]['data_used_gb'], 85.0)
+
+        # Replacing SIM 1 (new usage_reset_at & expiry) re-arms alerts for the new SIM
+        slots[0]['usage_reset_at'] = '2026-12-20T18:00:00'
+        slots[0]['data_used_gb'] = 0.0
+        alerts3, _ = self.m.evaluate_sim_alerts(
+            router_id=7, router_name='5G-Primary', slots=slots,
+            active_sim=1, current_period_gb=96.0, today=today, alert_state=state,
+        )
+        self.assertEqual(len(alerts3), 1)
+        self.assertEqual(alerts3[0]['kind'], 'data_limit')
+        self.assertEqual(alerts3[0]['threshold'], 95)
+
 
 class RfSwitchSafetyTests(TestCase):
     def test_board_to_ab_bits_truth_table(self):

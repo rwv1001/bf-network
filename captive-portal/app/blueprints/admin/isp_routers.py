@@ -774,6 +774,13 @@ def admin_isp_routers():
 
         elif action == 'update_sim_policy':
             import json as _json
+            from core.router_5g import (
+                SIM_STATUS_VALUES,
+                default_sim_location,
+                get_sim_slots,
+                parse_sim_expiry_date,
+            )
+
             router = ISPRouter.query.get_or_404(request.form.get('router_id'))
             mode = request.form.get('sim_switch_mode', 'manual').strip()
             if mode not in ('manual', 'periodic', 'quota', 'both'):
@@ -785,16 +792,58 @@ def admin_isp_routers():
             if raw_count.isdigit():
                 router.sim_count = max(2, min(16, int(raw_count)))
 
-            # Save per-SIM slot labels, APNs, and auto-switch enabled flags (supports 2..16 SIMs)
+            existing_by_slot = {sl['slot']: sl for sl in get_sim_slots(router)}
+
+            # Save per-SIM slot labels, APNs, physical locations, status/expiry, data limits & auto-switch flags
             slots_out = []
             for s in range(1, router.sim_count + 1):
+                prev = existing_by_slot.get(s, {})
+                board = (s - 1) // 2 + 1
+                board_slot = (s - 1) % 2 + 1
                 lbl = (request.form.get(f'slot_{s}_label') or '').strip()
                 apn = (request.form.get(f'slot_{s}_apn') or '').strip()
-                enabled = bool(request.form.get(f'slot_{s}_enabled')) if f'slot_{s}_present' in request.form else True
+                loc = (request.form.get(f'slot_{s}_location') or '').strip() or default_sim_location(board, board_slot)
+
+                sim_status = (request.form.get(f'slot_{s}_status') or prev.get('sim_status') or 'no_expiry').strip()
+                if sim_status not in SIM_STATUS_VALUES:
+                    sim_status = 'no_expiry'
+
+                raw_exp = (request.form.get(f'slot_{s}_expiry_date') or '').strip()
+                expiry_date = None
+                if sim_status == 'expires':
+                    parsed_exp = parse_sim_expiry_date(raw_exp)
+                    if parsed_exp is None:
+                        flash(f'SIM {s}: please provide a valid expiry date (YYYY-MM-DD) when status is "Expires on date".', 'error')
+                        return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+                    expiry_date = parsed_exp.isoformat()
+
+                raw_limit = (request.form.get(f'slot_{s}_data_limit_gb') or '').strip()
+                data_limit_gb = None
+                if sim_status != 'empty' and raw_limit:
+                    try:
+                        lim = float(raw_limit)
+                        if lim <= 0:
+                            raise ValueError()
+                        data_limit_gb = lim
+                    except ValueError:
+                        flash(f'SIM {s}: data limit (GB) must be a positive number.', 'error')
+                        return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
+                data_used_gb = 0.0 if sim_status == 'empty' else float(prev.get('data_used_gb') or 0.0)
+                usage_reset_at = None if sim_status == 'empty' else prev.get('usage_reset_at')
+                enabled = False if sim_status == 'empty' else (
+                    bool(request.form.get(f'slot_{s}_enabled')) if f'slot_{s}_present' in request.form else True
+                )
                 slots_out.append({
                     'slot': s,
-                    'label': lbl or f'Board {(s - 1) // 2 + 1} – SIM {(s - 1) % 2 + 1}',
+                    'label': lbl or f'Board {board} – SIM {board_slot}',
                     'apn': apn,
+                    'location': loc,
+                    'sim_status': sim_status,
+                    'expiry_date': expiry_date,
+                    'data_limit_gb': data_limit_gb,
+                    'data_used_gb': data_used_gb,
+                    'usage_reset_at': usage_reset_at,
                     'enabled': enabled,
                 })
             router.sim_slots_json = _json.dumps(slots_out)
@@ -839,9 +888,44 @@ def admin_isp_routers():
             flash(f'Multi-SIM switching policy saved for "{router.name}" ({router.sim_count} SIM slots).', 'success')
             return redirect(url_for('admin.isp_routers.admin_isp_routers'))
 
-        elif action == 'switch_sim':
+        elif action == 'reset_sim_slot':
+            import json as _json
             from datetime import datetime as _dt
-            from core.router_5g import switch_5g_router_sim
+            from core.router_5g import get_sim_slots
+
+            router = ISPRouter.query.get_or_404(request.form.get('router_id'))
+            try:
+                slot_num = int(request.form.get('slot', 0))
+            except ValueError:
+                slot_num = 0
+            slots = get_sim_slots(router)
+            found = False
+            now_iso = _dt.utcnow().isoformat()
+            for sl in slots:
+                if sl['slot'] == slot_num:
+                    sl['data_used_gb'] = 0.0
+                    sl['usage_reset_at'] = now_iso
+                    found = True
+                    break
+            if found:
+                router.sim_slots_json = _json.dumps(slots)
+                db.session.commit()
+                flash(f'Reset data usage counter for "{router.name}" SIM {slot_num}.', 'success')
+            else:
+                flash(f'Invalid SIM slot {slot_num}.', 'error')
+            return redirect(url_for('admin.isp_routers.admin_isp_routers'))
+
+        elif action == 'switch_sim':
+            import json as _json
+            from datetime import datetime as _dt
+            from core.router_5g import (
+                BYTES_PER_GB,
+                accumulate_active_sim_usage,
+                compute_slot_active_period_start,
+                get_sim_slots,
+                switch_5g_router_sim,
+            )
+            from blueprints.admin.traffic import query_isp_router_usage_bytes
 
             router = ISPRouter.query.get_or_404(request.form.get('router_id'))
             try:
@@ -850,12 +934,32 @@ def admin_isp_routers():
                 target_sim = 1
             res = switch_5g_router_sim(router, target_sim)
             if res.get('ok'):
+                now_utc = _dt.utcnow()
+                slots = get_sim_slots(router)
+                prev_active = router.active_sim
+                if int(res.get('active_sim') or target_sim) != prev_active:
+                    active_slot = next((s for s in slots if s['slot'] == prev_active), None)
+                    seg_start = compute_slot_active_period_start(
+                        now_utc,
+                        last_switched_at=router.sim_last_switched_at,
+                        usage_reset_at=active_slot.get('usage_reset_at') if active_slot else None,
+                        created_at=getattr(router, 'created_at', None),
+                    )
+                    seg_u = query_isp_router_usage_bytes(router.id, seg_start)
+                    metric = router.sim_quota_metric or 'total'
+                    seg_bytes = (
+                        seg_u['download_bytes'] if metric == 'download'
+                        else seg_u['upload_bytes'] if metric == 'upload'
+                        else seg_u['total_bytes']
+                    )
+                    slots = accumulate_active_sim_usage(slots, prev_active, seg_bytes / BYTES_PER_GB)
+                    router.sim_slots_json = _json.dumps(slots)
                 router.active_sim = int(res.get('active_sim') or target_sim)
                 if res.get('sim_count') and int(res['sim_count']) >= 2:
                     router.sim_count = int(res['sim_count'])
                 if res.get('model') and res['model'] != 'unknown':
                     router.modem_model = res['model']
-                router.sim_last_switched_at = _dt.utcnow()
+                router.sim_last_switched_at = now_utc
                 db.session.commit()
                 oper = res.get('operator') or 'connecting…'
                 flash(
@@ -896,17 +1000,33 @@ def admin_isp_routers():
     switch_hosts  = get_switch_hosts()
 
     # Compute current-period usage and SIM slot list per multi-SIM router for display
-    from datetime import datetime as _dt
-    from core.router_5g import compute_quota_window_start, get_sim_slots, BYTES_PER_GB
+    from datetime import datetime as _dt, timezone as _tz
+    from zoneinfo import ZoneInfo
+    from core.router_5g import (
+        BYTES_PER_GB,
+        compute_quota_window_start,
+        compute_slot_active_period_start,
+        get_sim_slots,
+        is_sim_expired,
+        parse_sim_expiry_date,
+        slot_effective_used_gb,
+    )
     from blueprints.admin.traffic import query_isp_router_usage_bytes, format_bytes
 
     multi_sim_usage = {}
     multi_sim_slots = {}
     now_utc = _dt.utcnow()
+    tz_name = os.getenv('TIMEZONE', 'Europe/London').strip() or 'Europe/London'
+    try:
+        today_local = _dt.now(_tz.utc).astimezone(ZoneInfo(tz_name)).date()
+    except Exception:
+        today_local = now_utc.date()
+
     for r in routers:
         if not r.is_multi_sim:
             continue
-        multi_sim_slots[r.id] = get_sim_slots(r)
+        slots = get_sim_slots(r)
+        metric = r.sim_quota_metric or 'total'
         since_dt = compute_quota_window_start(
             now_utc,
             window_mode=r.sim_quota_window or 'rolling_30d',
@@ -914,12 +1034,34 @@ def admin_isp_routers():
             last_switched_at=r.sim_last_switched_at,
         )
         u = query_isp_router_usage_bytes(r.id, since_dt)
-        metric = r.sim_quota_metric or 'total'
         metric_bytes = (
             u['download_bytes'] if metric == 'download'
             else u['upload_bytes'] if metric == 'upload'
             else u['total_bytes']
         )
+
+        active_slot = next((s for s in slots if s['slot'] == r.active_sim), None)
+        seg_start = compute_slot_active_period_start(
+            now_utc,
+            last_switched_at=r.sim_last_switched_at,
+            usage_reset_at=active_slot.get('usage_reset_at') if active_slot else None,
+            created_at=getattr(r, 'created_at', None),
+        )
+        seg_u = query_isp_router_usage_bytes(r.id, seg_start)
+        seg_bytes = (
+            seg_u['download_bytes'] if metric == 'download'
+            else seg_u['upload_bytes'] if metric == 'upload'
+            else seg_u['total_bytes']
+        )
+        seg_gb = seg_bytes / BYTES_PER_GB
+
+        for sl in slots:
+            sl['effective_used_gb'] = slot_effective_used_gb(sl, r.active_sim, seg_gb)
+            sl['is_expired'] = is_sim_expired(sl, today=today_local)
+            exp_obj = parse_sim_expiry_date(sl.get('expiry_date')) if sl.get('sim_status') == 'expires' else None
+            sl['days_left'] = (exp_obj - today_local).days if exp_obj is not None else None
+
+        multi_sim_slots[r.id] = slots
         multi_sim_usage[r.id] = {
             'since_dt': since_dt,
             'upload_str': format_bytes(u['upload_bytes']),

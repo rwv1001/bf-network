@@ -150,6 +150,40 @@ KEYEOF
         echo "Detected ${detected_modem_count} Waveshare board(s): ${detected_model} (${detected_sim_count} SIM slots)"
     fi
 
+    # ---- 2a. Physical Waveshare module labelling & SIM slot guide -----------
+    echo
+    echo "============================================================================"
+    echo " WAVESHARE MODULE LABELLING & SIM SLOT GUIDE"
+    echo "============================================================================"
+    if [ "$detected_modem_count" -gt 1 ]; then
+        echo "You have ${detected_modem_count} Waveshare Dual-SIM 5G modules connected."
+        echo "IMPORTANT: Clearly label each Waveshare enclosure with a physical sticker"
+        echo "           numbered 1, 2, ... (${detected_modem_count}) matching its Board number below,"
+        echo "           and label its USB port/cable too. Boards are ordered by USB bus"
+        echo "           path, so keep each module on the same USB port."
+        echo "           (Tip: if unsure which physical box is Board 1 vs Board 2, unplug"
+        echo "            one briefly and run 'bf-5g-sim detect' on the router to confirm.)"
+    else
+        echo "Clearly label this Waveshare module '1' on its enclosure (especially if you"
+        echo "may add additional Waveshare modules later)."
+    fi
+    echo
+    echo "Each Waveshare Dual-SIM 5G Dongle board has two nano-SIM slots silkscreen-"
+    echo "marked 'SIM1' (UIM1) and 'SIM2' (UIM2) on the PCB/enclosure edge:"
+    local _b_i _s1 _s2
+    for _b_i in $(seq 1 "$detected_modem_count"); do
+        _s1=$(( (_b_i - 1) * 2 + 1 ))
+        _s2=$(( (_b_i - 1) * 2 + 2 ))
+        echo "  Waveshare #${_b_i}:"
+        echo "    - Portal SIM ${_s1} -> Waveshare #${_b_i} – SIM1 slot (silkscreen SIM1 / UIM1)"
+        echo "    - Portal SIM ${_s2} -> Waveshare #${_b_i} – SIM2 slot (silkscreen SIM2 / UIM2)"
+    done
+    echo
+    echo "These location descriptions are pre-filled in the Admin Portal (ISP Routers)"
+    echo "and included in SIM expiry / data-limit alert emails so you always know"
+    echo "exactly which Waveshare module and SIM slot to replace."
+    echo "============================================================================"
+
     # ---- 2b. External aerial & RF switch hardware calculation + wiring ------
     local use_ext_aerial="" aerial_cables="2" rf_switches_needed="0" rf_switch_enabled="0"
     echo
