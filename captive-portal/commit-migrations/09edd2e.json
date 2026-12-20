@@ -1,0 +1,19 @@
+{
+  "description": "Tightens acl_rule_allocations rule_num range to 10000-19999, prevents blocked-pool DB row leaks in hp5130-acl.sh, and adds acl_rule_allocations to init-db.sql.",
+  "env": {
+    "add": [],
+    "remove": []
+  },
+  "post_update": {
+    "description": "Recreate kea container to apply the updated docker-compose entrypoint and tighten the acl_rule_allocations CHECK constraint (10000-19999)",
+    "commands": [
+      "docker compose up -d --no-deps kea"
+    ]
+  },
+  "post_rollback": {
+    "description": "Recreate kea container after rollback",
+    "commands": [
+      "docker compose up -d --no-deps kea"
+    ]
+  }
+}

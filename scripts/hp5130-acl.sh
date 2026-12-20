@@ -109,6 +109,12 @@ DEDUP_WINDOW="${ACL_DEDUP_WINDOW:-3}"
 QUEUE_UMASK="${ACL_QUEUE_UMASK:-0002}"
 QUEUE_GID="${ACL_QUEUE_GID:-}"
 RULE_BASE="${ACL_RULE_BASE:-10000}"
+case "$RULE_BASE" in
+  ''|*[!0-9]*) RULE_BASE=10000 ;;
+esac
+if [ "$RULE_BASE" -lt 10000 ] || [ "$RULE_BASE" -gt 19999 ]; then
+  RULE_BASE=10000
+fi
 
 umask "$QUEUE_UMASK" 2>/dev/null || true
 mkdir -p "$QUEUE_BASE" 2>/dev/null || true
@@ -360,6 +366,37 @@ print('\n'.join(acls))
 PY
 }
 
+# Return 0 if the IP falls inside any Kea BLOCKED pool CIDR (already covered by
+# blanket rules at 20000+ in hp5130-acl-baseline.sh), non-zero otherwise.
+ip_in_blocked_pool() {
+  _ip="$1"
+  [ -n "$PYTHON_BIN" ] && [ -f "$KEA_CONFIG_PATH" ] || return 1
+  _res=$("$PYTHON_BIN" - "$KEA_CONFIG_PATH" "$_ip" 2>/dev/null <<'PY'
+import ipaddress, json, sys
+cfg, ip_str = sys.argv[1], sys.argv[2]
+ip = ipaddress.ip_address(ip_str)
+try:
+    data = json.load(open(cfg))
+except Exception:
+    print('false'); sys.exit(0)
+for subnet in data.get('Dhcp4', {}).get('subnet4', []):
+    net = ipaddress.ip_network(subnet.get('subnet', ''), strict=False)
+    if ip not in net:
+        continue
+    for pool in subnet.get('pools', []):
+        if 'BLOCKED' in (pool.get('client-classes') or []):
+            start, end = [p.strip() for p in pool['pool'].split('-')]
+            for cidr in ipaddress.summarize_address_range(
+                    ipaddress.ip_address(start), ipaddress.ip_address(end)):
+                if ip in cidr:
+                    print('true'); sys.exit(0)
+    print('false'); sys.exit(0)
+print('false')
+PY
+  )
+  [ "$_res" = "true" ]
+}
+
 if [ "$MODE" = "worker" ]; then
   run_worker
   exit 0
@@ -436,6 +473,10 @@ PY
 
     PSQL_BIN="$(command -v psql 2>/dev/null || true)"
     DB_URL="${DATABASE_URL:-}"
+    if [ "$action" = "block" ] && ip_in_blocked_pool "$ip"; then
+      log "SKIP_BLOCKED_POOL action=block ip=$ip reason=covered_by_blanket_range"
+      continue
+    fi
     if [ -n "$PSQL_BIN" ] && [ -n "$DB_URL" ]; then
       if [ "$action" = "block" ]; then
         RULE_NUM=$("$PSQL_BIN" "$DB_URL" -t -A -c "
@@ -830,11 +871,18 @@ if [ -z "$VLAN_ID" ] || [ -z "$HOST_OFFSET" ]; then
   exit 0
 fi
 
+# Safety: never allocate or add a per-IP rule for an IP already covered by a
+# blanket blocked-pool range rule (20000+ in hp5130-acl-baseline.sh). Check
+# BEFORE inserting into acl_rule_allocations so no DB row is leaked.
+if [ "$ACTION" = "block" ] && ip_in_blocked_pool "$IP_ADDRESS"; then
+  log "SKIP_BLOCKED_POOL action=$ACTION ip=$IP_ADDRESS reason=covered_by_blanket_range"
+  exit 0
+fi
+
 # ---------------------------------------------------------------------------
 # Rule number allocation
 # Prefer a database-backed allocation (unique per IP, reuses freed numbers,
-# guaranteed to stay below 20000).  Falls back to the arithmetic formula if
-# DATABASE_URL is unavailable (e.g. running outside Docker without .env).
+# guaranteed to stay in RULE_BASE..19999).
 # ---------------------------------------------------------------------------
 RULE_NUM=""
 PSQL_BIN="$(command -v psql 2>/dev/null || true)"
@@ -890,40 +938,6 @@ if [ -z "$RULE_NUM" ]; then
   # Keep the hard failure for block so we never silently skip a deny rule.
   log "ERROR action=$ACTION ip=$IP_ADDRESS reason=no_rule_allocation"
   exit 1
-fi
-
-# Safety: never add a per-IP rule for an IP already covered by a blanket
-# blocked-pool range rule.  Blanket rules are added by hp5130-acl-baseline.sh
-# (rule BLOCK_RULE_BASE+offset) and are authoritative for blocked-pool IPs;
-# a redundant per-IP rule would outlive the lease and clutter the ACL.
-if [ "$ACTION" = "block" ] && [ -n "$PYTHON_BIN" ] && [ -f "$KEA_CONFIG_PATH" ]; then
-  _in_blocked_pool=$($PYTHON_BIN - <<'PY' "$KEA_CONFIG_PATH" "$IP_ADDRESS" 2>/dev/null
-import ipaddress, json, sys
-cfg, ip_str = sys.argv[1], sys.argv[2]
-ip = ipaddress.ip_address(ip_str)
-try:
-    data = json.load(open(cfg))
-except Exception:
-    print('false'); sys.exit(0)
-for subnet in data.get('Dhcp4', {}).get('subnet4', []):
-    net = ipaddress.ip_network(subnet.get('subnet', ''), strict=False)
-    if ip not in net:
-        continue
-    for pool in subnet.get('pools', []):
-        if 'BLOCKED' in (pool.get('client-classes') or []):
-            start, end = [p.strip() for p in pool['pool'].split('-')]
-            for cidr in ipaddress.summarize_address_range(
-                    ipaddress.ip_address(start), ipaddress.ip_address(end)):
-                if ip in cidr:
-                    print('true'); sys.exit(0)
-    print('false'); sys.exit(0)
-print('false')
-PY
-  )
-  if [ "$_in_blocked_pool" = "true" ]; then
-    log "SKIP_BLOCKED_POOL action=$ACTION ip=$IP_ADDRESS reason=covered_by_blanket_range"
-    exit 0
-  fi
 fi
 
 SSH_TTY_FLAG="${SSH_TTY_FLAG:--tt}"  # Changed: Default to -tt for Comware
