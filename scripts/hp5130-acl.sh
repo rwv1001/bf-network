@@ -140,7 +140,8 @@ janitor() {
     [ $((now_j - last_j)) -lt 3600 ] && return 0
   fi
   echo "$now_j" > "$marker" 2>/dev/null || return 0
-  find "$QUEUE_BASE" -maxdepth 1 -name '.dedup-*' -mtime +0 -delete 2>/dev/null || true
+  find "$QUEUE_BASE" -maxdepth 1 -name '.dedup-*' -mmin +60 -delete 2>/dev/null || true
+  find "$QUEUE_BASE" -maxdepth 1 -name '.acl-unblock-confirmed-*' -mtime +0 -delete 2>/dev/null || true
   for lf in "$QUEUE_BASE"/*.log; do
     [ -f "$lf" ] || continue
     sz=$(wc -c < "$lf" 2>/dev/null || echo 0)
